@@ -1,5 +1,4 @@
 using System.Collections.Generic;
-using System.Windows;
 
 namespace PortfolioWatch.Models
 {
@@ -25,7 +24,7 @@ namespace PortfolioWatch.Models
         public List<PortfolioTab> Tabs { get; set; } = new List<PortfolioTab>();
         public List<Stock> Stocks { get; set; } = new List<Stock>(); // Kept for backward compatibility
         public double WindowLeft { get; set; } = -9;
-        public double WindowTop { get; set; } = SystemParameters.WorkArea.Bottom + 34 - 800;
+        public double WindowTop { get; set; } = double.NaN;
         public double WindowWidth { get; set; } = 600;
         public double WindowHeight { get; set; } = 800;
         public string WindowTitle { get; set; } = "Watchlist";

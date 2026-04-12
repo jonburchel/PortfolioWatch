@@ -24,6 +24,7 @@ namespace PortfolioWatch
         private DragPreviewWindow? _dragPreviewWindow;
         private SettingsService _settingsService;
         private bool _isSyncing;
+        private System.Windows.Threading.DispatcherTimer? _resizeSaveTimer;
         private double _intendedLeft;
         private double _intendedTop;
         private bool _currentIsBelow;
@@ -117,15 +118,15 @@ namespace PortfolioWatch
             // Apply Theme
             ApplyTheme(settings.Theme);
 
-            // Create VM explicitly
-            var vm = new MainViewModel();
+            // Create VM explicitly, sharing the same SettingsService
+            var vm = new MainViewModel(_settingsService);
 
             // Initialize Floating Window FIRST
             _floatingWindow = new FloatingWindow();
             _floatingWindow.DataContext = vm;
 
             // Apply Settings to Floating Window
-            if (settings.WindowLeft != 0 && settings.WindowTop != 0)
+            if (!settings.IsFirstRun)
             {
                 _floatingWindow.Left = settings.WindowLeft;
                 _floatingWindow.Top = settings.WindowTop;
@@ -135,10 +136,6 @@ namespace PortfolioWatch
                 // Default position: Bottom Left, slightly overlapping taskbar
                 var desktopWorkingArea = SystemParameters.WorkArea;
                 _floatingWindow.Left = -10;
-                
-                // Ensure Height is valid
-                double fwHeight = _floatingWindow.Height;
-                MessageBox.Show(fwHeight.ToString());
 
                 // Sit -25px from the TOP of the taskbar
                 _floatingWindow.Top = desktopWorkingArea.Bottom - 87;
@@ -386,6 +383,26 @@ namespace PortfolioWatch
                 _intendedTop = _floatingWindow.Top;
 
                 _isSyncing = false;
+
+                // Debounced save: restart a short timer on each resize event
+                if (_resizeSaveTimer == null)
+                {
+                    _resizeSaveTimer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
+                    _resizeSaveTimer.Tick += (_, __) =>
+                    {
+                        _resizeSaveTimer.Stop();
+                        if (_floatingWindow != null && _mainWindow != null && _mainWindow.DataContext is MainViewModel vmResize)
+                        {
+                            vmResize.SaveWindowPositions(
+                                _floatingWindow.Left,
+                                _floatingWindow.Top,
+                                _mainWindow.Width,
+                                _mainWindow.Height);
+                        }
+                    };
+                }
+                _resizeSaveTimer.Stop();
+                _resizeSaveTimer.Start();
             };
 
             // Initialize VM data
@@ -418,6 +435,16 @@ namespace PortfolioWatch
             {
                 _dragPreviewWindow.Close();
                 _dragPreviewWindow = null;
+            }
+
+            // Save position immediately so it survives machine restarts
+            if (_floatingWindow != null && _mainWindow != null && _mainWindow.DataContext is MainViewModel vm)
+            {
+                vm.SaveWindowPositions(
+                    _floatingWindow.Left,
+                    _floatingWindow.Top,
+                    _mainWindow.Width,
+                    _mainWindow.Height);
             }
         }
 

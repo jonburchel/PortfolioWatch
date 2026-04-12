@@ -574,10 +574,12 @@ namespace PortfolioWatch.ViewModels
         public string DayChangeValueSortIcon => SortProperty == "DayChangeValue" ? (IsAscending ? "▲" : "▼") : "";
         public string MarketValueSortIcon => SortProperty == "MarketValue" ? (IsAscending ? "▲" : "▼") : "";
 
-        public MainViewModel()
+        public MainViewModel() : this(new SettingsService()) { }
+
+        public MainViewModel(SettingsService settingsService)
         {
             _stockService = new StockService();
-            _settingsService = new SettingsService();
+            _settingsService = settingsService;
             _updateService = new UpdateService();
             _geminiService = new GeminiService();
             

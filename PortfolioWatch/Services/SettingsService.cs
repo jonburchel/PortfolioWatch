@@ -150,12 +150,14 @@ namespace PortfolioWatch.Services
             {
                 _currentSettings = settings;
                 var json = JsonSerializer.Serialize(settings, new JsonSerializerOptions { WriteIndented = true });
-                File.WriteAllText(_filePath, json);
+                // Atomic write: write to temp file first, then replace
+                var tempPath = _filePath + ".tmp";
+                File.WriteAllText(tempPath, json);
+                File.Move(tempPath, _filePath, overwrite: true);
             }
             catch (Exception ex)
             {
                 Debug.WriteLine($"Failed to save settings: {ex.Message}");
-                // Ignore errors
             }
         }
 
