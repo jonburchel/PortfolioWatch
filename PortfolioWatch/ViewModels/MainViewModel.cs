@@ -46,6 +46,7 @@ namespace PortfolioWatch.ViewModels
         private bool _isBusy;
 
         private bool _isLoading;
+        private bool _dataLoaded;
         private bool _isTabSwitching;
 
         [ObservableProperty]
@@ -66,7 +67,7 @@ namespace PortfolioWatch.ViewModels
         private bool _isAscending = true;
 
         [ObservableProperty]
-        private string _windowTitle = "Watchlist (DEBUG)";
+        private string _windowTitle = "Watchlist";
 
         [ObservableProperty]
         private bool _isIndexesVisible = true;
@@ -672,12 +673,12 @@ namespace PortfolioWatch.ViewModels
 
         private async void LoadData(AppSettings? preloadedSettings)
         {
+            _isLoading = true;
             try
             {
                 // Yield execution to allow UI to render immediately
                 await Dispatcher.Yield();
 
-                _isLoading = true;
                 IsBusy = true;
                 StatusMessage = "Loading data...";
                 
@@ -793,6 +794,7 @@ namespace PortfolioWatch.ViewModels
             // Unblock UI immediately with cached data
             IsBusy = false;
             _isLoading = false;
+            _dataLoaded = true;
 
             // Initial fetch - Update Prices in background
             // We don't await this to allow the UI to be responsive immediately
@@ -1052,6 +1054,8 @@ namespace PortfolioWatch.ViewModels
 
         private void SaveStocks()
         {
+            if (_isLoading || !_dataLoaded) return;
+
             var settings = _settingsService.CurrentSettings;
             SyncViewModelToSettings(settings);
             _settingsService.SaveSettings(settings);
@@ -1059,6 +1063,10 @@ namespace PortfolioWatch.ViewModels
 
         public void SaveWindowPositions(double left, double top, double width, double height)
         {
+            // Don't save during startup; the VM state is incomplete and would
+            // overwrite the user's real data with empty/loading defaults.
+            if (_isLoading || !_dataLoaded) return;
+
             var settings = _settingsService.CurrentSettings;
             settings.WindowLeft = left;
             settings.WindowTop = top;

@@ -150,6 +150,16 @@ namespace PortfolioWatch.Services
             {
                 _currentSettings = settings;
                 var json = JsonSerializer.Serialize(settings, new JsonSerializerOptions { WriteIndented = true });
+
+                // Keep a rolling backup so data can be recovered if a bad save occurs
+                var backupPath = _filePath + ".bak";
+                try
+                {
+                    if (File.Exists(_filePath))
+                        File.Copy(_filePath, backupPath, overwrite: true);
+                }
+                catch { /* best-effort backup */ }
+
                 // Atomic write: write to temp file first, then replace
                 var tempPath = _filePath + ".tmp";
                 File.WriteAllText(tempPath, json);

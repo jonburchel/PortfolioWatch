@@ -19,4 +19,11 @@ dotnet publish "PortfolioWatch/PortfolioWatch.csproj" -c Release -r win-x64 --se
 
 Write-Host "Publish complete. Builds are available in the '$releaseDir' folder."
 
+# Deploy to auto-start location if it exists
+$autoStartExe = "F:\jburchel\PortfolioWatch.exe"
+if (Test-Path (Split-Path $autoStartExe)) {
+    Copy-Item "$releaseDir\FrameworkDependent\PortfolioWatch.exe" $autoStartExe -Force
+    Write-Host "Deployed to auto-start location: $autoStartExe"
+}
+
 .\Releases\FrameworkDependent\PortfolioWatch.exe
