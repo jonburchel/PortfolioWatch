@@ -75,7 +75,7 @@
                                 <MultiDataTrigger>
                                     <MultiDataTrigger.Conditions>
                                         <Condition Binding="{Binding ShowFloatingWindowIntradayPercent}" Value="False"/>
-                                        <Condition Binding="{Binding ShowFloatingWindowTotalValue}" Value="False"/>
+                                        <Condition Binding="{Binding FloatingShowsTotalValue}" Value="False"/>
                                         <Condition Binding="{Binding ShowFloatingWindowIntradayGraph}" Value="False"/>
                                     </MultiDataTrigger.Conditions>
                                     <Setter Property="Visibility" Value="Collapsed"/>
@@ -214,7 +214,7 @@
                                 <MultiDataTrigger>
                                     <MultiDataTrigger.Conditions>
                                         <Condition Binding="{Binding ShowFloatingWindowIntradayPercent}" Value="False"/>
-                                        <Condition Binding="{Binding ShowFloatingWindowTotalValue}" Value="False"/>
+                                        <Condition Binding="{Binding FloatingShowsTotalValue}" Value="False"/>
                                         <Condition Binding="{Binding ShowFloatingWindowIntradayGraph}" Value="False"/>
                                     </MultiDataTrigger.Conditions>
                                     <Setter Property="Visibility" Value="Collapsed"/>
@@ -279,7 +279,7 @@
                             <controls:OutlinedTextBlock Text="{Binding IntradayPortfolioValue, StringFormat={}{0:C0}}" 
                                        Stroke="Black" StrokeThickness="2" FontWeight="Bold"
                                        FontSize="9" HorizontalAlignment="Center" Margin="0,-1,0,-2" Opacity="1.0"
-                                       Visibility="{Binding ShowFloatingWindowTotalValue, Converter={StaticResource BooleanToVisibilityConverter}}">
+                                       Visibility="{Binding FloatingShowsTotalValue, Converter={StaticResource BooleanToVisibilityConverter}}">
                                                                 <controls:OutlinedTextBlock.Style>
                                     <Style TargetType="controls:OutlinedTextBlock">
                                         <Setter Property="Effect">

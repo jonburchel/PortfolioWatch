@@ -1,0 +1,100 @@
+<Window x:Class="PortfolioWatch.Views.TechnicalChartWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:controls="clr-namespace:PortfolioWatch.Controls"
+        Title="Chart" Height="760" Width="1000" MinHeight="520" MinWidth="680"
+        WindowStartupLocation="CenterScreen"
+        Background="{DynamicResource WindowBackgroundBrush}"
+        Foreground="{DynamicResource PrimaryForegroundBrush}"
+        Style="{StaticResource WindowStyle}">
+
+    <Grid x:Name="Root" Margin="16,12,16,12" Background="{DynamicResource WindowBackgroundBrush}">
+        <Grid.Resources>
+            <Style x:Key="RangeButton" TargetType="Button">
+                <Setter Property="Padding" Value="10,4"/>
+                <Setter Property="Margin" Value="4,0,0,0"/>
+                <Setter Property="FontSize" Value="12"/>
+                <Setter Property="Cursor" Value="Hand"/>
+                <Setter Property="Background" Value="Transparent"/>
+                <Setter Property="Foreground" Value="{DynamicResource SecondaryForegroundBrush}"/>
+                <Setter Property="BorderBrush" Value="{DynamicResource ControlBorderBrush}"/>
+                <Setter Property="BorderThickness" Value="1"/>
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="Button">
+                            <Border Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="4" Padding="{TemplateBinding Padding}">
+                                <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                            </Border>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
+        </Grid.Resources>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <!-- Header: what this is, and the one-line read -->
+        <Grid Margin="0,0,0,8">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+            <StackPanel>
+                <StackPanel Orientation="Horizontal">
+                    <TextBlock x:Name="SymbolText" FontSize="22" FontWeight="Bold" VerticalAlignment="Bottom"/>
+                    <TextBlock x:Name="PriceText" FontSize="18" FontWeight="SemiBold" Margin="12,0,0,1" VerticalAlignment="Bottom"/>
+                    <TextBlock x:Name="ChangeText" FontSize="13" FontWeight="SemiBold" Margin="8,0,0,3" VerticalAlignment="Bottom"/>
+                    <TextBlock x:Name="NameText" FontSize="12" Margin="12,0,0,3" VerticalAlignment="Bottom" Foreground="{DynamicResource SecondaryForegroundBrush}" TextTrimming="CharacterEllipsis" MaxWidth="320"/>
+                </StackPanel>
+                <TextBlock x:Name="SummaryText" FontSize="12" Margin="0,4,0,0" TextWrapping="Wrap" Foreground="{DynamicResource SecondaryForegroundBrush}"/>
+            </StackPanel>
+            <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Top">
+                <CheckBox x:Name="AveragesBox" Content="Moving averages" IsChecked="True" VerticalAlignment="Center" Margin="0,0,8,0" FontSize="12"
+                          Foreground="{DynamicResource SecondaryForegroundBrush}" Checked="Averages_Changed" Unchecked="Averages_Changed"/>
+                <Button x:Name="Range3M" Content="3M" Tag="63" Style="{StaticResource RangeButton}" Click="Range_Click"/>
+                <Button x:Name="Range6M" Content="6M" Tag="126" Style="{StaticResource RangeButton}" Click="Range_Click"/>
+                <Button x:Name="Range1Y" Content="1Y" Tag="252" Style="{StaticResource RangeButton}" Click="Range_Click"/>
+            </StackPanel>
+        </Grid>
+
+        <controls:TechnicalChart x:Name="Chart" Grid.Row="1"/>
+
+        <!-- The trigger prices in words -->
+        <Border Grid.Row="2" Margin="0,10,0,0" Padding="12,9" CornerRadius="6" Background="{DynamicResource ControlBackgroundBrush}" BorderBrush="{DynamicResource ControlBorderBrush}" BorderThickness="1">
+            <StackPanel>
+                <TextBlock x:Name="LevelsTitle" Text="Prices that would trigger the next signal" FontSize="12" FontWeight="SemiBold" Margin="0,0,0,5"/>
+                <ItemsControl x:Name="LevelList" Grid.IsSharedSizeScope="True">
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate>
+                            <Grid Margin="0,3" Opacity="{Binding RowOpacity}" ToolTip="{Binding Detail}">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="46"/>
+                                    <ColumnDefinition Width="Auto" SharedSizeGroup="LevelPrice"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <Border Background="{Binding SideBrush}" CornerRadius="3" Padding="0,1" HorizontalAlignment="Left" Width="38" VerticalAlignment="Center">
+                                    <TextBlock Text="{Binding SideText}" Foreground="White" FontSize="10.5" FontWeight="Bold" HorizontalAlignment="Center"/>
+                                </Border>
+                                <TextBlock Grid.Column="1" Text="{Binding PriceText}" FontSize="13" FontWeight="Bold" Foreground="{Binding SideBrush}" Margin="0,0,12,0" VerticalAlignment="Center"/>
+                                <TextBlock Grid.Column="2" VerticalAlignment="Center" TextTrimming="CharacterEllipsis">
+                                    <Run Text="{Binding Title, Mode=OneWay}" FontWeight="SemiBold"/>
+                                    <Run Text="{Binding Rule, Mode=OneWay}" Foreground="{DynamicResource SecondaryForegroundBrush}"/>
+                                </TextBlock>
+                                <TextBlock Grid.Column="3" Text="{Binding DistanceText}" FontSize="12" Foreground="{DynamicResource SecondaryForegroundBrush}" Margin="12,0,0,0" VerticalAlignment="Center"/>
+                            </Grid>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+                <TextBlock x:Name="NoLevelsText" Text="Nothing is close to a signal right now." FontSize="12" Foreground="{DynamicResource SecondaryForegroundBrush}" Visibility="Collapsed"/>
+            </StackPanel>
+        </Border>
+
+        <TextBlock Grid.Row="3" Margin="2,8,0,0" FontSize="10.5" TextWrapping="Wrap" Foreground="{DynamicResource TertiaryForegroundBrush}"
+                   Text="▲ ▼ MACD cross   ◆ RSI trigger   ◇ RSI entering a zone   ┄ price where the next signal fires. Green is the buy side, red the sell side. Daily closes; today's bar moves with the live price. These are what the indicators say, not advice: they are wrong often, and a signal is a reason to look, not to act."/>
+    </Grid>
+</Window>

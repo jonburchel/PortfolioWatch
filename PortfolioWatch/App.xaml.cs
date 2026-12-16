@@ -31,6 +31,55 @@ namespace PortfolioWatch
         private bool _currentIsRight;
 
         public static App CurrentApp => (App)Current;
+
+        /// <summary>
+        /// Shows a Windows notification from the tray icon (rendered as a toast on Windows 10/11).
+        /// Safe to call from any thread.
+        /// </summary>
+        private Action? _balloonClickAction;
+
+        public void ShowNotification(string title, string message, bool isWarning = false, Action? onClick = null)
+        {
+            try
+            {
+                Dispatcher.BeginInvoke(() =>
+                {
+                    _balloonClickAction = onClick;
+                    _notifyIcon?.ShowBalloonTip(title, message, isWarning ? BalloonIcon.Warning : BalloonIcon.Info);
+                });
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine($"Notification failed: {ex.Message}");
+            }
+        }
+        /// <summary>
+        /// One balloon listing several alerts (the batched digest). Rendered by the
+        /// tray icon as a custom popup, so it can be as tall as the list needs.
+        /// Closes itself after <paramref name="timeoutMs"/> or on click.
+        /// </summary>
+        public void ShowAlertDigest(IReadOnlyList<Models.MomentumAlert> alerts, string header, string sub, Action? onOpen, int timeoutMs = 180000)
+        {
+            try
+            {
+                Dispatcher.BeginInvoke(() =>
+                {
+                    if (_notifyIcon == null) return;
+                    var balloon = new Views.AlertDigestBalloon(alerts, header, sub, onOpen);
+                    _notifyIcon.ShowCustomBalloon(balloon, System.Windows.Controls.Primitives.PopupAnimation.Slide, timeoutMs);
+                });
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine($"Digest balloon failed: {ex.Message}");
+            }
+        }
+
+        public void CloseBalloon()
+        {
+            try { _notifyIcon?.CloseBalloon(); } catch { /* already gone */ }
+        }
+
         public FloatingWindow? FloatingWindow => _floatingWindow;
 
         [DllImport("user32.dll")]
@@ -82,6 +131,14 @@ namespace PortfolioWatch
 
         protected override void OnStartup(StartupEventArgs e)
         {
+            // Development aid: draw one chart to a PNG and exit (see ChartRenderHarness).
+            if (e.Args.Length >= 3 && e.Args[0] == "--render-chart")
+            {
+                base.OnStartup(e);
+                Helpers.ChartRenderHarness.Run(this, e.Args);
+                return;
+            }
+
             _mutex = new Mutex(true, MutexName, out bool createdNew);
             if (!createdNew)
             {
@@ -319,6 +376,13 @@ namespace PortfolioWatch
             };
 
             if (_notifyIcon != null) _notifyIcon.TrayLeftMouseUp += (s, args) => ShowMainWindow(true);
+            if (_notifyIcon != null) _notifyIcon.TrayBalloonTipClicked += (s, args) =>
+            {
+                var action = _balloonClickAction;
+                _balloonClickAction = null;
+                if (action != null) action();
+                else ShowMainWindow(true, forcePin: true);
+            };
 
             // Window Syncing (MainWindow side)
             _mainWindow.LocationChanged += (s, args) =>

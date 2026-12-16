@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Net.Http;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Globalization;
 using System.Net;
@@ -19,6 +20,39 @@ namespace PortfolioWatch.Services
         private readonly HttpClient _httpClient;
         private string _crumb = string.Empty;
         private bool _crumbAttempted = false;
+
+        public event Action<Stock, Helpers.MomentumEvent>? MomentumSignalDetected;
+
+        // Recompute RSI/MACD for a stock (cheap: ~250 points) and surface any new events.
+        // Indexes get their indicators computed (shown in the UI) but never raise alerts.
+        private void RunMomentum(Stock stock)
+        {
+            try
+            {
+                var events = stock.RecalculateMomentum();
+                if (events.Count == 0) return;
+                bool isIndex;
+                lock (_indexes) { isIndex = _indexes.Contains(stock); }
+                if (isIndex) return;
+                foreach (var ev in events)
+                {
+                    MomentumSignalDetected?.Invoke(stock, ev);
+                }
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"Momentum calc failed for {stock.Symbol}: {ex.Message}");
+            }
+        }
+
+        // Fallback cache of upcoming earnings dates keyed by symbol. Built from Nasdaq's
+        // per-day calendar endpoint (api/calendar/earnings?date=...) because the per-symbol
+        // analyst/{symbol}/earnings-date endpoint sometimes returns an empty announcement
+        // (e.g. when Zacks hasn't published the date), even on the morning of report day.
+        private readonly Dictionary<string, DateTime> _upcomingEarningsCalendar =
+            new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+        private DateTime? _upcomingEarningsCalendarBuiltFor;
+        private readonly SemaphoreSlim _upcomingEarningsCalendarLock = new SemaphoreSlim(1, 1);
 
         private async Task<T> ExecuteWithRetryAsync<T>(Func<Task<T>> action, int maxRetries = 3, int delayMs = 1000)
         {
@@ -252,6 +286,11 @@ namespace PortfolioWatch.Services
         private async Task UpdateAllStockDataAsync(Stock stock, string range)
         {
             await EnsureCrumbAsync();
+            // Kick off the 100-day-avg-volume refresh as fire-and-forget so price
+            // refresh never blocks on it. EnsureHundredDayAverageVolumeAsync is
+            // self-throttled (cached per stock per UTC day).
+            _ = Task.Run(() => EnsureHundredDayAverageVolumeAsync(stock));
+            _ = Task.Run(() => EnsureDailyClosesAsync(stock));
             await Task.WhenAll(
                 UpdateStockDataAsync(stock, range),
                 UpdateStockAuxiliaryDataAsync(stock)
@@ -304,6 +343,16 @@ namespace PortfolioWatch.Services
         {
             try
             {
+                // Refresh per-bar baseline data in the background. Cached after the
+                // first successful fetch each day, so this is essentially free on
+                // subsequent ticks.
+                foreach (var s in _stocks.Concat(_indexes))
+                {
+                    var captured = s;
+                    _ = Task.Run(() => EnsureHundredDayAverageVolumeAsync(captured));
+                    _ = Task.Run(() => EnsureDailyClosesAsync(captured));
+                }
+
                 var tasks = _stocks.Concat(_indexes).Select(s => UpdateStockDataAsync(s, range));
                 await Task.WhenAll(tasks);
                 return ServiceResult<bool>.Ok(true);
@@ -318,6 +367,7 @@ namespace PortfolioWatch.Services
         {
             try
             {
+                await EnsureUpcomingEarningsCalendarAsync();
                 var tasks = _stocks.Select(stock => UpdateStockEarningsAsync(stock));
                 await Task.WhenAll(tasks);
                 return ServiceResult<bool>.Ok(true);
@@ -325,6 +375,59 @@ namespace PortfolioWatch.Services
             catch (Exception ex)
             {
                 return ServiceResult<bool>.Fail($"Failed to update earnings: {ex.Message}");
+            }
+        }
+
+        // Builds (or refreshes once per day) a symbol -> earnings-date map by walking
+        // Nasdaq's daily calendar endpoint for today through today + 7 days. Used as a
+        // fallback when the per-symbol earnings-date endpoint has no announcement.
+        private async Task EnsureUpcomingEarningsCalendarAsync()
+        {
+            var today = DateTime.Now.Date;
+            if (_upcomingEarningsCalendarBuiltFor == today) return;
+
+            await _upcomingEarningsCalendarLock.WaitAsync();
+            try
+            {
+                if (_upcomingEarningsCalendarBuiltFor == today) return;
+
+                var fresh = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+                for (int offset = 0; offset <= 7; offset++)
+                {
+                    var day = today.AddDays(offset);
+                    var url = $"https://api.nasdaq.com/api/calendar/earnings?date={day:yyyy-MM-dd}";
+                    try
+                    {
+                        var json = await ExecuteWithRetryAsync(() => _httpClient.GetStringAsync(url));
+                        using var doc = JsonDocument.Parse(json);
+                        if (!doc.RootElement.TryGetProperty("data", out var data) ||
+                            data.ValueKind != JsonValueKind.Object) continue;
+                        if (!data.TryGetProperty("rows", out var rows) ||
+                            rows.ValueKind != JsonValueKind.Array) continue;
+
+                        foreach (var row in rows.EnumerateArray())
+                        {
+                            if (!row.TryGetProperty("symbol", out var symProp)) continue;
+                            var sym = symProp.GetString();
+                            if (string.IsNullOrWhiteSpace(sym)) continue;
+                            // First occurrence wins: dates are visited in chronological order,
+                            // so a stock that appears on multiple days keeps the earliest one.
+                            if (!fresh.ContainsKey(sym)) fresh[sym] = day;
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        System.Diagnostics.Debug.WriteLine($"Earnings calendar fetch failed for {day:yyyy-MM-dd}: {ex.Message}");
+                    }
+                }
+
+                _upcomingEarningsCalendar.Clear();
+                foreach (var kv in fresh) _upcomingEarningsCalendar[kv.Key] = kv.Value;
+                _upcomingEarningsCalendarBuiltFor = today;
+            }
+            finally
+            {
+                _upcomingEarningsCalendarLock.Release();
             }
         }
 
@@ -589,6 +692,11 @@ namespace PortfolioWatch.Services
             {
                 string symbol = GetEffectiveSymbol(stock);
 
+                // Ensure the daily earnings calendar is populated so the fallback below
+                // can fire even when this method is reached via the per-stock auxiliary
+                // refresh path (UpdateStockAuxiliaryDataAsync), not just the bulk path.
+                await EnsureUpcomingEarningsCalendarAsync();
+
                 double ParseDouble(JsonElement element, string propName)
                 {
                     if (element.TryGetProperty(propName, out var prop))
@@ -652,14 +760,15 @@ namespace PortfolioWatch.Services
                 // Use analyst endpoint as company endpoint often returns 404
                 var dateUrl = $"https://api.nasdaq.com/api/analyst/{symbol}/earnings-date";
                 var dateResponse = await ExecuteWithRetryAsync(() => _httpClient.GetStringAsync(dateUrl));
-                
+
                 using var dateDoc = JsonDocument.Parse(dateResponse);
-                
+
+                bool dateAssignedFromAnalyst = false;
                 if (dateDoc.RootElement.TryGetProperty("data", out var dateData) &&
                     dateData.ValueKind != JsonValueKind.Null)
                 {
                     // Try to parse from announcement string: "Earnings announcement* for LULU: Dec 11, 2025"
-                    if (dateData.TryGetProperty("announcement", out var announcementProp) && 
+                    if (dateData.TryGetProperty("announcement", out var announcementProp) &&
                         announcementProp.GetString() is string announcement)
                     {
                         var parts = announcement.Split(':');
@@ -669,6 +778,7 @@ namespace PortfolioWatch.Services
                             // Try parsing "Dec 11, 2025"
                             if (DateTime.TryParse(dateStr, new CultureInfo("en-US"), DateTimeStyles.None, out var earningsDate))
                             {
+                                dateAssignedFromAnalyst = true;
                                 // Check if upcoming in next 7 days (approx 5 business days)
                                 if (earningsDate >= DateTime.Now.Date && (earningsDate - DateTime.Now.Date).TotalDays <= 7)
                                 {
@@ -684,10 +794,18 @@ namespace PortfolioWatch.Services
                         }
                     }
                 }
-                else
+
+                // 3. Fallback: when the per-symbol endpoint has no parseable date (Nasdaq's
+                // analyst feed is missing dates for some tickers, e.g. AMAT on report day),
+                // consult the daily earnings calendar we pre-fetched.
+                if (!dateAssignedFromAnalyst &&
+                    _upcomingEarningsCalendar.TryGetValue(symbol, out var calendarDate) &&
+                    calendarDate >= DateTime.Now.Date &&
+                    (calendarDate - DateTime.Now.Date).TotalDays <= 7)
                 {
-                    // No upcoming earnings data found, and no recent earnings found (or we wouldn't be here)
-                    stock.EarningsStatus = "None";
+                    stock.EarningsStatus = "Upcoming";
+                    stock.EarningsDate = calendarDate;
+                    stock.EarningsMessage = $"Earnings Upcoming\nDate: {calendarDate:d}";
                 }
             }
             catch (Exception ex)
@@ -704,111 +822,254 @@ namespace PortfolioWatch.Services
             try
             {
                 string symbol = GetEffectiveSymbol(stock);
+
+                // The front-expiry call also returns the full list of expiration dates.
                 var url = $"https://query2.finance.yahoo.com/v7/finance/options/{symbol}?crumb={_crumb}";
                 var response = await ExecuteWithRetryAsync(() => _httpClient.GetStringAsync(url));
-                
+
                 using var doc = JsonDocument.Parse(response);
                 var result = doc.RootElement.GetProperty("optionChain").GetProperty("result")[0];
-                var options = result.GetProperty("options")[0];
-                
-                // Get Expiration Date
-                if (options.TryGetProperty("expirationDate", out var expDateProp))
+
+                double spot = (double)stock.Price;
+                if (spot <= 0 && result.TryGetProperty("quote", out var quoteEl) &&
+                    quoteEl.TryGetProperty("regularMarketPrice", out var rmp))
                 {
-                    long unixSeconds = expDateProp.GetInt64();
-                    stock.OptionsImpactDate = DateTimeOffset.FromUnixTimeSeconds(unixSeconds).LocalDateTime;
+                    spot = rmp.GetDouble();
+                }
+                if (spot <= 0) return;
+
+                var expirations = new List<long>();
+                if (result.TryGetProperty("expirationDates", out var expProp) && expProp.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var e in expProp.EnumerateArray()) expirations.Add(e.GetInt64());
+                }
+                if (expirations.Count == 0) return;
+
+                const int MaxExpiries = 4;
+                int expiryCount = Math.Min(MaxExpiries, expirations.Count);
+
+                long callVolTotal = 0, putVolTotal = 0, callOITotal = 0, putOITotal = 0;
+                var aggStrikeOI = new Dictionary<double, (long callOI, long putOI)>();
+                double? frontAtmIv = null, farAtmIv = null;
+                double frontCallIvAtm = 0, frontPutIvAtm = 0;
+                double skewWeightedSum = 0, skewWeight = 0;
+
+                for (int i = 0; i < expiryCount; i++)
+                {
+                    long expUnix = expirations[i];
+                    JsonDocument? extraDoc = null;
+                    try
+                    {
+                        JsonElement optionBlock;
+                        if (i == 0)
+                        {
+                            var opts0 = result.GetProperty("options");
+                            if (opts0.GetArrayLength() == 0) continue;
+                            optionBlock = opts0[0];
+                        }
+                        else
+                        {
+                            // Subsequent expiries require a per-date fetch.
+                            var exUrl = $"https://query2.finance.yahoo.com/v7/finance/options/{symbol}?date={expUnix}&crumb={_crumb}";
+                            var exResp = await ExecuteWithRetryAsync(() => _httpClient.GetStringAsync(exUrl));
+                            extraDoc = JsonDocument.Parse(exResp);
+                            var exResult = extraDoc.RootElement.GetProperty("optionChain").GetProperty("result")[0];
+                            var optsArr = exResult.GetProperty("options");
+                            if (optsArr.GetArrayLength() == 0) continue;
+                            optionBlock = optsArr[0];
+                        }
+
+                        var calls = optionBlock.GetProperty("calls");
+                        var puts = optionBlock.GetProperty("puts");
+
+                        double atmCallIv = 0, atmPutIv = 0;
+                        double bestCallDist = double.MaxValue, bestPutDist = double.MaxValue;
+                        var callIvByStrike = new List<(double strike, double iv)>();
+                        var putIvByStrike = new List<(double strike, double iv)>();
+
+                        foreach (var call in calls.EnumerateArray())
+                        {
+                            long vol = call.TryGetProperty("volume", out var v) ? (long)v.GetDouble() : 0;
+                            long oi = call.TryGetProperty("openInterest", out var o) ? (long)o.GetDouble() : 0;
+                            callVolTotal += vol; callOITotal += oi;
+                            double strike = call.GetProperty("strike").GetDouble();
+                            aggStrikeOI.TryGetValue(strike, out var exCall);
+                            aggStrikeOI[strike] = (exCall.callOI + oi, exCall.putOI);
+                            if (call.TryGetProperty("impliedVolatility", out var ivp))
+                            {
+                                double iv = ivp.GetDouble();
+                                if (iv > 0)
+                                {
+                                    callIvByStrike.Add((strike, iv));
+                                    double d = Math.Abs(strike - spot);
+                                    if (d < bestCallDist) { bestCallDist = d; atmCallIv = iv; }
+                                }
+                            }
+                        }
+                        foreach (var put in puts.EnumerateArray())
+                        {
+                            long vol = put.TryGetProperty("volume", out var v) ? (long)v.GetDouble() : 0;
+                            long oi = put.TryGetProperty("openInterest", out var o) ? (long)o.GetDouble() : 0;
+                            putVolTotal += vol; putOITotal += oi;
+                            double strike = put.GetProperty("strike").GetDouble();
+                            aggStrikeOI.TryGetValue(strike, out var exPut);
+                            aggStrikeOI[strike] = (exPut.callOI, exPut.putOI + oi);
+                            if (put.TryGetProperty("impliedVolatility", out var ivp))
+                            {
+                                double iv = ivp.GetDouble();
+                                if (iv > 0)
+                                {
+                                    putIvByStrike.Add((strike, iv));
+                                    double d = Math.Abs(strike - spot);
+                                    if (d < bestPutDist) { bestPutDist = d; atmPutIv = iv; }
+                                }
+                            }
+                        }
+
+                        double atmIv = 0; int n = 0;
+                        if (atmCallIv > 0) { atmIv += atmCallIv; n++; }
+                        if (atmPutIv > 0) { atmIv += atmPutIv; n++; }
+                        atmIv = n > 0 ? atmIv / n : 0;
+
+                        double daysToExp = (DateTimeOffset.FromUnixTimeSeconds(expUnix).UtcDateTime - DateTime.UtcNow).TotalDays;
+                        double tYears = Math.Max(daysToExp, 0) / 365.0;
+
+                        if (i == 0)
+                        {
+                            frontAtmIv = atmIv > 0 ? atmIv : (double?)null;
+                            frontCallIvAtm = atmCallIv;
+                            frontPutIvAtm = atmPutIv;
+                        }
+                        if (farAtmIv == null && daysToExp >= 25 && atmIv > 0)
+                        {
+                            farAtmIv = atmIv;
+                        }
+
+                        // Delta-free 25-delta skew proxy: strike offset ~ 0.674 * sigma * sqrt(T).
+                        if (atmIv > 0 && tYears > 0)
+                        {
+                            double off = 0.674 * atmIv * Math.Sqrt(tYears);
+                            double putIv = NearestIv(putIvByStrike, spot * Math.Exp(-off));
+                            double callIv = NearestIv(callIvByStrike, spot * Math.Exp(off));
+                            if (putIv > 0 && callIv > 0)
+                            {
+                                double w = 1.0 / (1.0 + i); // weight nearer expiries more
+                                skewWeightedSum += (putIv - callIv) * w;
+                                skewWeight += w;
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        extraDoc?.Dispose();
+                    }
                 }
 
-                var calls = options.GetProperty("calls");
-                var puts = options.GetProperty("puts");
+                stock.CallVolume = callVolTotal;
+                stock.PutVolume = putVolTotal;
+                stock.TotalVolume = callVolTotal + putVolTotal;
+                stock.OpenInterest = callOITotal + putOITotal;
+                stock.AtmIv = frontAtmIv;
+                stock.FarAtmIv = farAtmIv;
+                stock.CallIV = frontCallIvAtm > 0 ? frontCallIvAtm : (double?)null;
+                stock.PutIV = frontPutIvAtm > 0 ? frontPutIvAtm : (double?)null;
+                stock.PutCallSkew = skewWeight > 0 ? (double?)(skewWeightedSum / skewWeight) : null;
 
-                long callVol = 0;
-                long putVol = 0;
-                long callOI = 0;
-                long putOI = 0;
+                // Front expiry is the nearest catalyst date.
+                stock.OptionsImpactDate = DateTimeOffset.FromUnixTimeSeconds(expirations[0]).LocalDateTime;
 
-                // Simplified Max Pain Calculation
-                // We need a list of all strikes and their OI
-                var strikes = new Dictionary<double, (long callOI, long putOI)>();
-
-                foreach (var call in calls.EnumerateArray())
-                {
-                    callVol += call.TryGetProperty("volume", out var v) ? (long)v.GetDouble() : 0; // Volume is sometimes double in JSON
-                    long oi = call.TryGetProperty("openInterest", out var o) ? (long)o.GetDouble() : 0;
-                    callOI += oi;
-                    
-                    double strike = call.GetProperty("strike").GetDouble();
-                    if (!strikes.ContainsKey(strike)) strikes[strike] = (0, 0);
-                    strikes[strike] = (strikes[strike].callOI + oi, strikes[strike].putOI);
-                }
-
-                foreach (var put in puts.EnumerateArray())
-                {
-                    putVol += put.TryGetProperty("volume", out var v) ? (long)v.GetDouble() : 0;
-                    long oi = put.TryGetProperty("openInterest", out var o) ? (long)o.GetDouble() : 0;
-                    putOI += oi;
-
-                    double strike = put.GetProperty("strike").GetDouble();
-                    if (!strikes.ContainsKey(strike)) strikes[strike] = (0, 0);
-                    strikes[strike] = (strikes[strike].callOI, strikes[strike].putOI + oi);
-                }
-
-                stock.CallVolume = callVol;
-                stock.PutVolume = putVol;
-                stock.TotalVolume = callVol + putVol;
-                stock.OpenInterest = callOI + putOI;
-
-                // Calculate Max Pain
+                // Max Pain across all aggregated expiries.
                 double minPainValue = double.MaxValue;
                 double maxPainStrike = 0;
-
-                foreach (var strikeCandidate in strikes.Keys)
+                foreach (var candidate in aggStrikeOI.Keys)
                 {
                     double totalPain = 0;
-                    foreach (var kvp in strikes)
+                    foreach (var kvp in aggStrikeOI)
                     {
                         double strike = kvp.Key;
-                        long cOI = kvp.Value.callOI;
-                        long pOI = kvp.Value.putOI;
-
-                        // If price expires at strikeCandidate:
-                        // Calls are ITM if strike < strikeCandidate
-                        if (strike < strikeCandidate)
-                        {
-                            totalPain += (strikeCandidate - strike) * cOI;
-                        }
-                        // Puts are ITM if strike > strikeCandidate
-                        if (strike > strikeCandidate)
-                        {
-                            totalPain += (strike - strikeCandidate) * pOI;
-                        }
+                        if (candidate > strike) totalPain += (candidate - strike) * kvp.Value.callOI;
+                        else if (candidate < strike) totalPain += (strike - candidate) * kvp.Value.putOI;
                     }
-
-                    if (totalPain < minPainValue)
-                    {
-                        minPainValue = totalPain;
-                        maxPainStrike = strikeCandidate;
-                    }
+                    if (totalPain < minPainValue) { minPainValue = totalPain; maxPainStrike = candidate; }
                 }
-
                 stock.MaxPainPrice = (decimal)maxPainStrike;
-                
-                // Check for Unusual Volume (Simplified: Volume > OI for any strike, or Total Vol > Avg Vol proxy)
-                // For now, let's just say if Total Volume is high relative to something, but we don't have historical options volume.
-                // Let's use a simple heuristic: If Call/Put Ratio is extreme (> 2 or < 0.5) AND Volume is significant (> 1000)
-                if (stock.TotalVolume > 1000 && (stock.CallVolume > 2 * stock.PutVolume || stock.PutVolume > 2 * stock.CallVolume))
+
+                // Open-interest concentration (Herfindahl). High => a genuine pin; low => diffuse.
+                double totalOI = 0;
+                foreach (var x in aggStrikeOI.Values) totalOI += x.callOI + x.putOI;
+                double herf = 0;
+                if (totalOI > 0)
                 {
-                    stock.UnusualOptionsVolume = true;
+                    foreach (var x in aggStrikeOI.Values)
+                    {
+                        double share = (x.callOI + x.putOI) / totalOI;
+                        herf += share * share;
+                    }
                 }
-                else
-                {
-                    stock.UnusualOptionsVolume = false;
-                }
+                stock.MaxPainConcentration = herf;
+
+                // Realized volatility for IV-vs-realized context (best effort, light extra call).
+                stock.RealizedVol = await FetchRealizedVolAsync(symbol);
+
+                // Unusual volume heuristic on the aggregated front expiries.
+                stock.UnusualOptionsVolume = stock.TotalVolume > 1000 &&
+                    (stock.CallVolume > 2 * stock.PutVolume || stock.PutVolume > 2 * stock.CallVolume);
 
                 stock.RefreshDirectionalConfidence();
             }
             catch (Exception ex)
             {
                 System.Diagnostics.Debug.WriteLine($"Failed to update options for {stock.Symbol}: {ex.Message}");
+            }
+        }
+
+        // Returns the implied volatility of the contract whose strike is closest to target (0 if none).
+        private static double NearestIv(List<(double strike, double iv)> rows, double target)
+        {
+            double best = 0, bestDist = double.MaxValue;
+            foreach (var r in rows)
+            {
+                double d = Math.Abs(r.strike - target);
+                if (d < bestDist) { bestDist = d; best = r.iv; }
+            }
+            return best;
+        }
+
+        // 20-day annualized realized volatility from daily closes. Best effort; null on failure.
+        private async Task<double?> FetchRealizedVolAsync(string symbol)
+        {
+            try
+            {
+                var url = $"https://query1.finance.yahoo.com/v8/finance/chart/{Uri.EscapeDataString(symbol)}?interval=1d&range=2mo";
+                var response = await ExecuteWithRetryAsync(() => _httpClient.GetStringAsync(url));
+                using var doc = JsonDocument.Parse(response);
+                var chart = doc.RootElement.GetProperty("chart");
+                if (chart.TryGetProperty("error", out var error) && error.ValueKind != JsonValueKind.Null) return null;
+                var result = chart.GetProperty("result")[0];
+                var closesEl = result.GetProperty("indicators").GetProperty("quote")[0].GetProperty("close");
+                var closes = new List<double>();
+                foreach (var c in closesEl.EnumerateArray())
+                {
+                    if (c.ValueKind == JsonValueKind.Number) closes.Add(c.GetDouble());
+                }
+                if (closes.Count < 21) return null;
+
+                int n = 20;
+                var rets = new List<double>();
+                for (int i = closes.Count - n; i < closes.Count; i++)
+                {
+                    if (closes[i - 1] > 0 && closes[i] > 0)
+                        rets.Add(Math.Log(closes[i] / closes[i - 1]));
+                }
+                if (rets.Count < 2) return null;
+
+                double mean = rets.Average();
+                double variance = rets.Sum(r => (r - mean) * (r - mean)) / (rets.Count - 1);
+                return Math.Sqrt(variance) * Math.Sqrt(252);
+            }
+            catch
+            {
+                return null;
             }
         }
 
@@ -961,7 +1222,20 @@ namespace PortfolioWatch.Services
             public long RegularMarketTime { get; set; }
             public List<double> History { get; set; } = new();
             public List<DateTime> Timestamps { get; set; } = new();
+            public List<double> Volume { get; set; } = new();
         }
+
+        // Some indexes (e.g. ^GSPC, ^IXIC) report no meaningful volume from Yahoo.
+        // Use a tracking ETF as a volume proxy so the dashed baseline + intraday
+        // volume line still convey "is today busy or quiet?" for the index.
+        private static readonly Dictionary<string, string> ETFVolumeProxyMap =
+            new(StringComparer.OrdinalIgnoreCase)
+            {
+                { "^GSPC", "SPY" },
+                { "^IXIC", "QQQ" },
+                { "^DJI",  "DIA" },
+                { "^RUT",  "IWM" }
+            };
 
         private async Task<ChartResult?> FetchChartDataAsync(string symbol, string range)
         {
@@ -973,6 +1247,8 @@ namespace PortfolioWatch.Services
                     case "1d": interval = "5m"; break;
                     case "5d": interval = "15m"; break;
                     case "1mo": interval = "60m"; break;
+                    case "3mo": interval = "1d"; break;
+                    case "6mo": interval = "1d"; break;
                     case "1y": interval = "1d"; break;
                     case "5y": interval = "1wk"; break;
                     case "10y": interval = "1mo"; break;
@@ -1014,6 +1290,10 @@ namespace PortfolioWatch.Services
                 {
                     var timestampList = timestamps.EnumerateArray().ToList();
                     var closeList = closes.EnumerateArray().ToList();
+                    // Volume is parallel to close; absent / null entries map to 0.
+                    var volumeList = quoteArray[0].TryGetProperty("volume", out var volProp) && volProp.ValueKind == JsonValueKind.Array
+                        ? volProp.EnumerateArray().ToList()
+                        : new List<JsonElement>();
 
                     for (int i = 0; i < Math.Min(timestampList.Count, closeList.Count); i++)
                     {
@@ -1022,6 +1302,13 @@ namespace PortfolioWatch.Services
                             data.History.Add(closeList[i].GetDouble());
                             long unixSeconds = timestampList[i].GetInt64();
                             data.Timestamps.Add(DateTimeOffset.FromUnixTimeSeconds(unixSeconds).LocalDateTime);
+
+                            double bucketVol = 0;
+                            if (i < volumeList.Count && volumeList[i].ValueKind == JsonValueKind.Number)
+                            {
+                                bucketVol = volumeList[i].GetDouble();
+                            }
+                            data.Volume.Add(bucketVol);
                         }
                     }
                 }
@@ -1032,6 +1319,73 @@ namespace PortfolioWatch.Services
             {
                 System.Diagnostics.Debug.WriteLine($"Failed to fetch chart data for {symbol}: {ex.Message}");
                 return null;
+            }
+        }
+
+        // Fetches the last 100 trading days of daily volume from Yahoo, averages it,
+        // and caches the result on the Stock. Cached results are reused for the rest
+        // of the UTC day, so this fires at most once per stock per day. Index symbols
+        // are routed through ETFVolumeProxyMap because Yahoo returns 0-volume for
+        // most index tickers.
+        private async Task EnsureHundredDayAverageVolumeAsync(Stock stock)
+        {
+            try
+            {
+                if (stock == null) return;
+                if (stock.HundredDayAverageVolumeFetchedUtc.Date == DateTime.UtcNow.Date && stock.HundredDayAverageVolume > 0)
+                {
+                    return; // Already fresh today
+                }
+
+                string symbol = GetEffectiveSymbol(stock);
+                if (ETFVolumeProxyMap.TryGetValue(symbol, out var proxy))
+                {
+                    symbol = proxy;
+                }
+                if (string.IsNullOrWhiteSpace(symbol)) return;
+
+                // 1y of daily bars gives ~252 trading days; we slice the last 100.
+                var url = $"https://query1.finance.yahoo.com/v8/finance/chart/{Uri.EscapeDataString(symbol)}?interval=1d&range=1y";
+                var response = await ExecuteWithRetryAsync(() => _httpClient.GetStringAsync(url));
+
+                using var doc = JsonDocument.Parse(response);
+                var chart = doc.RootElement.GetProperty("chart");
+                if (chart.TryGetProperty("error", out var error) && error.ValueKind != JsonValueKind.Null) return;
+
+                var resultsArr = chart.GetProperty("result");
+                if (resultsArr.GetArrayLength() == 0) return;
+                var result = resultsArr[0];
+
+                if (!result.TryGetProperty("indicators", out var indicators)) return;
+                if (!indicators.TryGetProperty("quote", out var quoteArr) || quoteArr.GetArrayLength() == 0) return;
+                if (!quoteArr[0].TryGetProperty("volume", out var volProp) || volProp.ValueKind != JsonValueKind.Array) return;
+
+                var allVolumes = new List<double>();
+                foreach (var v in volProp.EnumerateArray())
+                {
+                    if (v.ValueKind == JsonValueKind.Number)
+                    {
+                        var d = v.GetDouble();
+                        if (d > 0) allVolumes.Add(d);
+                    }
+                }
+
+                if (allVolumes.Count == 0) return;
+
+                // Take the most recent 100 trading days (or all we have if fewer).
+                var lastN = allVolumes.Count > 100
+                    ? allVolumes.GetRange(allVolumes.Count - 100, 100)
+                    : allVolumes;
+
+                long avg = (long)lastN.Average();
+                if (avg <= 0) return;
+
+                stock.HundredDayAverageVolume = avg;
+                stock.HundredDayAverageVolumeFetchedUtc = DateTime.UtcNow;
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"100d avg volume fetch failed for {stock?.Symbol}: {ex.Message}");
             }
         }
 
@@ -1051,6 +1405,7 @@ namespace PortfolioWatch.Services
                 // Always update history (clears it if empty)
                 stock.History = mainData.History;
                 stock.Timestamps = mainData.Timestamps;
+                stock.Volume = mainData.Volume;
 
                 if (range == "1d")
                 {
@@ -1118,6 +1473,7 @@ namespace PortfolioWatch.Services
                     stock.IntradayChangePercent = stock.ChangePercent;
                     stock.IntradayHistory = new List<double>(stock.History);
                     stock.IntradayTimestamps = new List<DateTime>(stock.Timestamps);
+                    stock.IntradayVolume = new List<double>(mainData.Volume);
                 }
                 else
                 {
@@ -1147,12 +1503,83 @@ namespace PortfolioWatch.Services
                         }
                         stock.IntradayHistory = intradayData.History;
                         stock.IntradayTimestamps = intradayData.Timestamps;
+                        stock.IntradayVolume = intradayData.Volume;
                     }
                 }
+
+                // Live price is in: refresh RSI/MACD with today's provisional bar.
+                RunMomentum(stock);
             }
             catch (Exception ex)
             {
                 System.Diagnostics.Debug.WriteLine($"Failed to update {stock.Symbol}: {ex.Message}");
+            }
+        }
+
+        // Fetches two years of completed daily closes for RSI/MACD. Two, so the indicators are
+        // already warmed up at the start of a one-year graph (MACD needs 34 bars before its
+        // first value). Cached per stock per UTC day.
+        // Uses the stock's own symbol (not the ETF volume proxy) because these are prices.
+        private async Task EnsureDailyClosesAsync(Stock stock)
+        {
+            try
+            {
+                if (stock == null) return;
+                if (stock.DailyClosesFetchedUtc.Date == DateTime.UtcNow.Date && stock.DailyCloses.Count > 0) return;
+
+                string symbol = GetEffectiveSymbol(stock);
+                if (string.IsNullOrWhiteSpace(symbol)) return;
+
+                var url = $"https://query1.finance.yahoo.com/v8/finance/chart/{Uri.EscapeDataString(symbol)}?interval=1d&range=2y";
+                var response = await ExecuteWithRetryAsync(() => _httpClient.GetStringAsync(url));
+
+                using var doc = JsonDocument.Parse(response);
+                var chart = doc.RootElement.GetProperty("chart");
+                if (chart.TryGetProperty("error", out var error) && error.ValueKind != JsonValueKind.Null) return;
+                var resultsArr = chart.GetProperty("result");
+                if (resultsArr.GetArrayLength() == 0) return;
+                var result = resultsArr[0];
+
+                if (!result.TryGetProperty("timestamp", out var tsArr) || tsArr.ValueKind != JsonValueKind.Array) return;
+                if (!result.TryGetProperty("indicators", out var indicators)) return;
+                if (!indicators.TryGetProperty("quote", out var quoteArr) || quoteArr.GetArrayLength() == 0) return;
+                if (!quoteArr[0].TryGetProperty("close", out var closeArr) || closeArr.ValueKind != JsonValueKind.Array) return;
+
+                TimeZoneInfo? et = null;
+                try { et = TimeZoneInfo.FindSystemTimeZoneById("Eastern Standard Time"); } catch { }
+
+                var closes = new List<double>();
+                var dates = new List<DateTime>();
+                var tsList = tsArr.EnumerateArray().ToList();
+                var closeList = closeArr.EnumerateArray().ToList();
+                int count = Math.Min(tsList.Count, closeList.Count);
+                for (int i = 0; i < count; i++)
+                {
+                    if (closeList[i].ValueKind != JsonValueKind.Number) continue; // Yahoo emits null for missing bars
+                    double c = closeList[i].GetDouble();
+                    if (c <= 0) continue;
+                    var dto = DateTimeOffset.FromUnixTimeSeconds(tsList[i].GetInt64());
+                    var date = et != null ? TimeZoneInfo.ConvertTime(dto, et).Date : dto.UtcDateTime.Date;
+                    if (dates.Count > 0 && dates[dates.Count - 1] == date)
+                    {
+                        closes[closes.Count - 1] = c; // same-day duplicate: keep the latest
+                        continue;
+                    }
+                    closes.Add(c);
+                    dates.Add(date);
+                }
+
+                if (closes.Count < 35) return; // not enough for MACD(26)+signal(9)
+
+                stock.DailyCloses = closes;
+                stock.DailyCloseDates = dates;
+                stock.DailyClosesFetchedUtc = DateTime.UtcNow;
+
+                RunMomentum(stock);
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"Daily closes fetch failed for {stock?.Symbol}: {ex.Message}");
             }
         }
     }

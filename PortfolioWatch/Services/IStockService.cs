@@ -6,6 +6,8 @@ namespace PortfolioWatch.Services
 {
     public interface IStockService
     {
+        /// <summary>Raised (on a background thread) when a stock produces a new RSI/MACD event.</summary>
+        event System.Action<Stock, Helpers.MomentumEvent>? MomentumSignalDetected;
         List<Stock> GetDefaultStocks();
         Task<ServiceResult<List<Stock>>> GetStocksAsync();
         Task<ServiceResult<List<Stock>>> GetIndexesAsync();

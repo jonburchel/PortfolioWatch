@@ -1,0 +1,144 @@
+<Window x:Class="PortfolioWatch.Views.FidelitySyncWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:wv2="clr-namespace:Microsoft.Web.WebView2.Wpf;assembly=Microsoft.Web.WebView2.Wpf"
+        xmlns:converters="clr-namespace:PortfolioWatch.Converters"
+        Title="Fidelity sync" Height="820" Width="1080" MinHeight="520" MinWidth="720"
+        WindowStartupLocation="CenterScreen"
+        Background="{DynamicResource WindowBackgroundBrush}"
+        Foreground="{DynamicResource PrimaryForegroundBrush}"
+        Style="{StaticResource WindowStyle}">
+
+    <Window.Resources>
+        <BooleanToVisibilityConverter x:Key="BoolToVis"/>
+        <converters:InverseBooleanToVisibilityConverter x:Key="InverseBoolToVis"/>
+        <converters:StringToVisibilityConverter x:Key="StringToVis"/>
+        <Style TargetType="Button">
+            <Setter Property="Padding" Value="12,6"/>
+            <Setter Property="Margin" Value="6,0,0,0"/>
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="4" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+            <Style.Triggers>
+                <Trigger Property="IsEnabled" Value="False">
+                    <Setter Property="Opacity" Value="0.4"/>
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+    </Window.Resources>
+
+    <Grid Margin="16,12,16,14">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <TextBlock Text="Fidelity sync" FontSize="20" FontWeight="SemiBold" Margin="0,0,0,4"/>
+        <TextBlock Grid.Row="1" Text="{Binding Status}" TextWrapping="Wrap" FontSize="13" Foreground="{DynamicResource SecondaryForegroundBrush}" Margin="0,0,0,10"/>
+
+        <!-- Fidelity's own site, in this app's private browser profile. -->
+        <Border Grid.Row="2" BorderBrush="{DynamicResource ControlBorderBrush}" BorderThickness="1" Visibility="{Binding IsBrowsing, Converter={StaticResource BoolToVis}}">
+            <wv2:WebView2 x:Name="Web"/>
+        </Border>
+
+        <!-- What was found. -->
+        <Border Grid.Row="2" Background="{DynamicResource ControlBackgroundBrush}" BorderBrush="{DynamicResource ControlBorderBrush}" BorderThickness="1" CornerRadius="6"
+                Visibility="{Binding IsBrowsing, Converter={StaticResource InverseBoolToVis}}">
+            <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="6">
+                <StackPanel>
+                    <ItemsControl ItemsSource="{Binding Orders}">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <Border BorderBrush="{DynamicResource SeparatorBrush}" BorderThickness="0,0,0,1" Padding="8,9">
+                                    <Border.Style>
+                                        <Style TargetType="Border">
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding IsNew}" Value="False">
+                                                    <Setter Property="Opacity" Value="0.55"/>
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </Border.Style>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="30"/>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <CheckBox IsChecked="{Binding IsSelected}" IsEnabled="{Binding IsNew}" VerticalAlignment="Center"/>
+                                        <StackPanel Grid.Column="1">
+                                            <StackPanel Orientation="Horizontal">
+                                                <TextBlock Text="{Binding DateDisplay}" Width="52" FontSize="12" Foreground="{DynamicResource SecondaryForegroundBrush}" VerticalAlignment="Center"/>
+                                                <TextBlock Text="{Binding Action}" FontWeight="Bold" FontSize="13" Foreground="{Binding ActionColor}" Width="44" VerticalAlignment="Center"/>
+                                                <TextBlock Text="{Binding Detail}" FontSize="13" FontWeight="SemiBold" Foreground="{DynamicResource PrimaryForegroundBrush}" VerticalAlignment="Center"/>
+                                            </StackPanel>
+                                            <TextBlock Text="{Binding Where}" FontSize="11" Margin="52,3,0,0" Foreground="{DynamicResource SecondaryForegroundBrush}" TextTrimming="CharacterEllipsis"/>
+                                            <TextBlock Text="{Binding Warning}" FontSize="11" Margin="52,3,0,0" Foreground="#f0ad4e" TextWrapping="Wrap" Visibility="{Binding Warning, Converter={StaticResource StringToVis}}"/>
+                                        </StackPanel>
+                                        <TextBlock Grid.Column="2" Text="{Binding Chip}" FontSize="11" FontStyle="Italic" Margin="10,0,4,0" VerticalAlignment="Center" Foreground="{DynamicResource SecondaryForegroundBrush}"/>
+                                    </Grid>
+                                </Border>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+
+                    <ItemsControl ItemsSource="{Binding CashFixes}">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <Border BorderBrush="{DynamicResource SeparatorBrush}" BorderThickness="0,0,0,1" Padding="8,9">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="30"/>
+                                            <ColumnDefinition Width="*"/>
+                                        </Grid.ColumnDefinitions>
+                                        <CheckBox IsChecked="{Binding IsSelected}" VerticalAlignment="Center"/>
+                                        <StackPanel Grid.Column="1">
+                                            <TextBlock Text="{Binding Display}" FontSize="13" FontWeight="SemiBold" Foreground="{DynamicResource PrimaryForegroundBrush}" TextWrapping="Wrap"/>
+                                            <TextBlock Text="{Binding Hint}" FontSize="11" Margin="0,3,0,0" Foreground="{DynamicResource SecondaryForegroundBrush}" TextWrapping="Wrap"/>
+                                        </StackPanel>
+                                    </Grid>
+                                </Border>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+
+                    <ItemsControl ItemsSource="{Binding Notes}" Margin="8,10,8,6">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <TextBlock Text="{Binding}" FontSize="12" Margin="0,0,0,5" Foreground="#f0ad4e" TextWrapping="Wrap"/>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                </StackPanel>
+            </ScrollViewer>
+        </Border>
+
+        <Grid Grid.Row="3" Margin="0,12,0,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+            <TextBlock x:Name="FootNote" FontSize="11" Foreground="{DynamicResource TertiaryForegroundBrush}" VerticalAlignment="Center" TextWrapping="Wrap" Margin="0,0,10,0"
+                       Text="You sign in on Fidelity's own page. The password stays in this window's browser profile on this PC; Portfolio Watch only reads the Activity &amp; Orders and Positions pages."/>
+            <StackPanel Grid.Column="1" Orientation="Horizontal">
+                <Button x:Name="UseNowButton" Content="Read this page now" Click="UseNow_Click" Background="Transparent" Foreground="{DynamicResource PrimaryForegroundBrush}" BorderThickness="1" BorderBrush="{DynamicResource ControlBorderBrush}"
+                        Visibility="{Binding IsBrowsing, Converter={StaticResource BoolToVis}}" ToolTip="Skip the wait and use the orders currently on screen"/>
+                <Button Content="Back to Fidelity" Click="Back_Click" Background="Transparent" Foreground="{DynamicResource PrimaryForegroundBrush}" BorderThickness="1" BorderBrush="{DynamicResource ControlBorderBrush}"
+                        Visibility="{Binding IsBrowsing, Converter={StaticResource InverseBoolToVis}}"/>
+                <Button Content="{Binding ApplyLabel}" Command="{Binding ApplyCommand}" Background="{DynamicResource AccentColorBrush}" Foreground="White" BorderThickness="0"
+                        Visibility="{Binding IsBrowsing, Converter={StaticResource InverseBoolToVis}}"/>
+                <Button Content="Close" Click="Close_Click" Background="Transparent" Foreground="{DynamicResource PrimaryForegroundBrush}" BorderThickness="1" BorderBrush="{DynamicResource ControlBorderBrush}"/>
+            </StackPanel>
+        </Grid>
+    </Grid>
+</Window>

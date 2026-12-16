@@ -1,6 +1,6 @@
 # PortfolioWatch Features & Implementation Details
 
-This document provides an exhaustive breakdown of the features, behaviors, and technical implementation details of the PortfolioWatch application (v1.0).
+This document provides an exhaustive breakdown of the features, behaviors, and technical implementation details of the PortfolioWatch application (v1.1.0).
 
 ## 1. Core Architecture
 
@@ -153,6 +153,51 @@ The application uses a system of emoji-based flags to alert the user to signific
         *   Logic: Higher relative volume indicates institutional participation and validates the price move.
     *   **Color**: Green if price is up, Red if price is down.
 
+*   **Momentum Flag (RSI / MACD)**:
+    *   **Icons**:
+        *   **Buy-side (🧊)**: RSI in or near the oversold zone, a fresh MACD bullish crossover, or MACD converging toward one.
+        *   **Sell-side (🔥)**: RSI in or near the overbought zone, a fresh MACD bearish crossover, or MACD converging toward one.
+    *   **Data**: Computed locally from ~1 year of daily closes (Yahoo chart API, `interval=1d&range=1y`, fetched once per stock per day) plus the live price as today's provisional bar, so the values move intraday. Indicators: Wilder RSI(14) and MACD(12, 26, 9) with the signal EMA seeded from an SMA (standard charting-package convention). See `Helpers/TechnicalIndicators.cs` and `Stock.RecalculateMomentum()`.
+    *   **RSI Readout**: Every stock row shows `RSI nn.n` (one decimal, so the number always agrees with its colour) under the symbol once history has loaded. The colour is a *zone* colour, directional: green = at/below the buy threshold, yellow-green = within the approach band (default 5 points) of it, grey = neutral, orange = within the approach band of the sell threshold, red = at/above it. Hover or click it (or the flag) for the full popup.
+    *   **MACD Chip**: Next to the RSI readout, only when there is something to act on: `MACD ▲ today` / `MACD ▼ 2d ago` for a signal-line cross within the last 3 bars, or `MACD ▲ in ~3d` / `MACD ▼ in ~3d` when the gap is closing fast enough to cross within ~10 trading days. ▲ = toward/after a bullish cross, ▼ = bearish.
+    *   **Crossover Outlook** (`TechnicalIndicators.CrossOutlook`): the gap velocity is the average per-bar shrink of |histogram| over the last 2-3 bars (positive = converging); the ETA is |histogram| / velocity when the latest bar shrank, i.e. the implied trading days to a cross at the current pace. The popup's *Crossover outlook* row reads e.g. "Closing in on a bullish cross: gap 2.53, narrowing 0.87/day, about 3 trading days away at this pace", or "Gap widening: bearish momentum still building, no cross in sight". *Converging* (used for the 🧊/🔥 lean and the heads-up alert) = three straight shrinking bars now ≤15% of the 60-day range, OR two straight shrinking bars with an ETA ≤ 5 days.
+    *   **Popup**: RSI value and zone, a one-line explanation of what RSI(14) is, a 60-day RSI mini-chart with dashed 30/70 guides and the colour legend; MACD gap (histogram), a one-line explanation of MACD(12, 26, 9), a 60-day mini-chart, MACD/signal values, state and the crossover outlook; a plain-English read of what the two indicators say together; the stock's last 8 signals; signal strength. Explanations and legends follow the configured thresholds.
+    *   **Signal Strength** (0-10): RSI contributes 4.0 at the threshold rising to 10 at 10 points beyond it (2.0-4.0 inside the approach band). A MACD crossover contributes 6.0 on the day of the cross, decaying by 1.0 per day for 3 days; MACD convergence contributes 2.0. When RSI and MACD agree on direction the result gets a +2.0 confirmation bonus. RSI extremes take precedence over MACD when they disagree, because the RSI thresholds are the explicit buy/sell triggers.
+    *   **Notifications**: Windows toast notifications (via the tray icon) when any of these happen, each at most once per stock per event per trading day (`Stock.MomentumAlertsSent`), so restarts and intraday wobble don't re-alert:
+        *   RSI crosses below the oversold threshold (default 30) — buy zone; RSI crosses back above it — classic buy trigger.
+        *   RSI crosses above the overbought threshold (default 70) — sell zone; RSI crosses back below it — classic sell trigger.
+        *   MACD line crosses above / below its signal line (bullish / bearish crossover), with a note on whether it happened below or above the zero line.
+        *   MACD line crosses the zero line (intermediate trend change).
+        *   *Heads-up* alerts (toggleable): RSI enters the approach band, or MACD becomes *converging* (see Crossover Outlook above); the toast is titled with the ETA when known, e.g. "MACD bullish cross in ~3d".
+    *   **Settings** (menu → *Momentum alerts (RSI / MACD)*): enable/disable notifications, heads-up alerts on/off, held-positions-only, editable RSI thresholds, and an **alert history** window (last 200 alerts with price and RSI at the time, persisted in `settings.json`). Indexes get indicators but never raise alerts.
+    *   **Trading note**: RSI 30/70 are the thresholds; the *trigger* most traders act on is the re-cross (RSI turning back up through 30, or back down through 70), ideally confirmed by a MACD crossover in the same direction. The popup text and the confirmation bonus are built around that sequence.
+
+### 3.5b. Fidelity Trade Sync (Gmail)
+*   **Problem it solves**: Fidelity has no retail API, so holdings had to be re-typed after every trade. Fidelity does, however, email "Your trade confirmation is available" the morning after each trade. The app watches Gmail for those and turns each line into a one-click holdings update.
+*   **What the email contains**: account (last 4 digits), BOUGHT/SOLD, the security's legal name (e.g. `MICRON TECHNOLOGY INC COM`) and the execution price. It does **not** contain the quantity, so the user supplies that (or ticks *sold all*).
+*   **Connection**: Gmail over IMAP (`imap.gmail.com:993`, MailKit) using a **Google App Password**. The password is stored DPAPI-encrypted for the current Windows user (`FidelityMailSettings.AppPasswordProtected`). Read-only: nothing is marked, moved or deleted. Setup lives under menu → *Fidelity trade sync (Gmail)* → *Gmail connection...*, which tests the login before saving.
+*   **Polling**: 45 s after startup, then every 10 minutes. First run looks back 7 days; later runs overlap 2 days and de-duplicate by Message-Id (`ProcessedMessageIds`, capped at 500).
+*   **Parsing** (`FidelityMailService.Parse`): the HTML table (`Account: XXXXX1234` + `Action | Security | Price` rows) is preferred; the plain-text body (where the table collapses to `...PriceSOLDORACLE CORP129.9350SOLD...`) is the fallback. Multiple accounts and multiple fills per email are handled.
+*   **Symbol resolution**: the legal name is tokenized with corporate noise words removed (INC, CORP, COM, SPON ADS, CL C, NY REGISTRY, USD0.001...) and scored against the names of stocks already in the app (preferring the mapped tab), with abbreviation-prefix matching (`EXPL` ≈ `EXPLORATION`). Below a 0.5 score it falls back to Yahoo search. The user can always edit the symbol before applying.
+*   **Account → tab mapping**: the first time an account suffix appears the user picks the tab; the choice is remembered (`AccountTabMap`) and pre-selected afterwards.
+*   **Review window** (*Review trades...*): each pending line shows date, action, security, price and account, with Tab, Symbol, Shares (or *sold all*), the current share count in that tab, and Apply / Skip. Apply adds or subtracts shares (a BOUGHT for a symbol not yet in the tab adds it, like the search box does). Applied/skipped rows stay listed, greyed, up to 100.
+*   **Notifications**: one toast per check summarising the new lines; clicking it opens the review window.
+
+### 3.5d. Private Mode
+*   **What it is**: a per-device switch (eye button next to the main window's menu, or *Private mode* in either menu) that masks every share count and dollar amount with dots while percentages, allocation pies, day %, gain % and the momentum signals stay visible. For screenshots, or for showing the app to a visitor. Persisted in `settings.json` (`PrivateMode`); never synced, so the phone and the website each have their own switch (the holdings page has a *Private* button in its header, the widget a checkbox in its setup screen).
+*   **How**: `Helpers.PrivacyMode.Instance` is a static `INotifyPropertyChanged` flag the view model mirrors, so ToolTips and Popups (outside the window's visual tree) can bind to it; `Converters.PrivateMaskConverter` formats a number with the given format string or returns the mask. The shares editor is hidden behind a masked TextBlock; the floating widget's total-value decoration is suppressed while private.
+
+### 3.5c. Labyrinth Park Sync (single source of truth)
+*   **What it is**: menu → *Labyrinth Park sync*. When enabled, labyrinthpark.org owns the data: tabs, watchlists, tax buckets, RSI thresholds and alert preferences live in the site's shared `PortfolioConfig`; share counts come from the site's holdings snapshot (one position list per brokerage account). The desktop app, the holdings web page and the phone widget all read the same records.
+*   **Sign-in**: the site's desktop bridge page (`/livingdesk-auth?app=portfoliowatch&embedded=1`) runs the real Google sign-in inside the app's own WebView2 (`Views/LabyrinthParkSignInWindow`). It hands back a Firebase ID token plus a refresh token over the native bridge (state-nonce checked, constant time). The refresh token is stored DPAPI-protected; ID tokens are refreshed via Google's securetoken endpoint and sent as `X-Firebase-Token` (`Services/LabyrinthParkClient.cs`).
+*   **First enable**: if the site has no config yet, `Views/SyncSetupWindow` asks which site account (roth, blink, 401k-primary…) each local tab mirrors, or "watchlist only"; the local tabs are then uploaded as the initial config.
+*   **Pull** (start-up, every 5 min, *Sync now*): `GET /api/portal-portfolio/bootstrap` → tabs are rebuilt from the config (symbols = watchlist ∪ positions of the mapped account), share counts set from positions, tax buckets and thresholds applied. Stock objects are kept where symbols match so charts/flags don't flicker. Window geometry, opacity, theme and scale stay local.
+*   **Push**: any persisted local change rebuilds the config JSON; if it differs from the last known server state it is `PUT` after a 2.5 s debounce. Editing a share count in a mapped tab becomes a server **trade** (BUY/SELL of the delta at the current price, with step-up reauth via `/api/reauth`); if the server refuses, the local value reverts. Applying a Fidelity confirmation posts the trade with the email's price/date. Normalize, screenshot import and `.pwatch` open are refused while sync is on (they would overwrite server holdings).
+*   **Flags to the web**: every hour (and after a manual sync) the desktop pushes its computed flags (earnings, news, options, insider, RVOL, momentum) to `POST /api/portal-portfolio/signals`, so the holdings page shows the same icons and explanations. RSI/MACD themselves are also computed server-side (`api/shared/portfolio-signals.js`, a port of `TechnicalIndicators.cs`) so the web and phone never depend on the desktop being on.
+
+*   **Row add/remove with sync on**: deleting a row from an account tab records a SELL of the server's whole position for that account (so the site, phone and other desktops drop it too); if the server refuses, the row is put back. A row with shares arriving in an account tab (e.g. dragged from another tab) journals the difference as a BUY/SELL. Watchlist-only rows need no trade: the debounced config push drops/adds them. Also reachable from the widget's right-click menu, not only the main window's ☰ menu.
+*   **Cash with sync on**: each account's cash balance (`holdings.cashByAccount` in the bootstrap) rides on that tab's money-market row (SPAXX by default; 1 share = $1), so it counts in the tab total and the grand total exactly as the broker's account total does. The row is created on pull when the account has cash and the tab has none. Editing the row's share count does **not** journal a trade: it sets the account's cash on the server (`POST /api/portal-portfolio/cash`, same step-up reauth as a trade) and reverts if the server refuses. This is how withdrawals, deposits, dividends, interest and fees get corrected, since Fidelity sends no trade confirmation for them. Trades still move cash on their own, server-side.
+
 ### 3.6. Tabbed Portfolio
 *   **Overview**: The application supports multiple portfolios organized via tabs, allowing users to categorize holdings (e.g., "Long Term", "Speculative", "Tech Sector").
 *   **Management**:
@@ -221,6 +266,7 @@ The application uses a system of emoji-based flags to alert the user to signific
     *   Portfolios (Name, Stocks, Share Counts, "Include in Total" preference).
     *   User preferences (Theme, Opacity, Sort Order, Range).
     *   Update settings (Last check time, Snooze time).
+    *   Momentum alert settings (enabled, heads-up, held-only, RSI thresholds) and the alert history; per-stock last RSI/MACD values and alert de-duplication dates. Daily close history itself is not persisted (re-fetched on startup).
 
 ### 4.2. Import/Export
 *   **Export**: Saves the current watchlist and settings to a user-selected JSON file.
@@ -242,7 +288,13 @@ The application uses a system of emoji-based flags to alert the user to signific
     *   **Startup**: Checks immediately on app launch.
     *   **Daily**: Checks every 24 hours if the app is left running.
     *   **Manual**: "Check for updates" button in the context menu.
-*   **Logic**: Compares `Assembly.GetEntryAssembly().GetName().Version` with the version tag from GitHub (stripping 'v' prefix).
+*   **Logic** (`UpdateService.IsReleaseNewer`): an update is offered only when the running file's SHA-256 matches no release asset **and** the release is ahead of the running build:
+    *   release tag version (stripping 'v') higher than the assembly version: offered;
+    *   lower: never offered, whatever its date;
+    *   equal: offered only if the release was published after this build was made;
+    *   a tag that is not a version number: dates alone decide.
+*   **Why**: until 2026-12-16 a hash mismatch alone counted as "update available". A build made on this machine never matches a published hash, so the app offered the v1.0 release of 2025-12-12 as an update and replaced the 1.1.0 build with it (dropping every newer setting from `settings.json` on its first save).
+*   **Publishing a release**: raise `<Version>` in the csproj first and tag the release with that number; a release whose tag is not above the builds already in use is ignored by them.
 
 ### 5.2. Update Application
 *   **Verification**:
@@ -294,3 +346,51 @@ The application uses a system of emoji-based flags to alert the user to signific
 *   `Newtonsoft.Json`: JSON parsing (for API responses).
 *   `System.Text.Json`: JSON serialization (for settings).
 *   `HtmlAgilityPack`: HTML parsing (for Yahoo Finance scraping).
+
+### Batched alert toasts (digest)
+Momentum alerts no longer pop one Windows toast each. New alerts queue for a 25-second settle
+window, and while nobody has touched the keyboard or mouse for two minutes (GetLastInputInfo)
+they keep accumulating. When input resumes, everything queued since you stepped away arrives as
+ONE tray balloon (`Views/AlertDigestBalloon`): "📣 N momentum signals since 6:32 AM", firm signals
+first, then heads-ups, each with price, RSI, held shares and time. Click it for the full alert
+history window; ✕ dismisses. A lone alert still uses the ordinary toast. The same digest idea is
+mirrored on the holdings page (🔔 Alerts bell, browser Notification API while the page is open)
+and in the Android widget 1.11 (one notification per batch, polled every 10 minutes).
+
+### Fidelity sync (orders page, same day)
+
+Menu: *Fidelity trade sync -> Sync from Fidelity now (today's orders)...* (`SyncFromFidelityCommand`, `MainViewModel.FidelitySync.cs`). Requires Labyrinth Park sync to be on.
+
+- **Why**: Fidelity's trade-confirmation email (the Gmail path) arrives the morning after a trade and has no share count. The Activity & Orders page has account, shares, fill price and amount the moment an order fills.
+- **How**: `Views/FidelitySyncWindow` hosts Fidelity's own site in a private WebView2 profile (`%APPDATA%/PortfolioWatch/webview2-fidelity`, password autosave on). The user signs in on Fidelity's page; the window only reads: the Activity & Orders page text, then the Positions grid rows (cells by ag-grid `col-id`: `sym`, `qty`, `curVal`, `cstBasTot`). It types and clicks nothing on Fidelity, with one exception: the sign-in form, when a sign-in has been saved (next section).
+- **Parsing is server-side** (`site/api/shared/fidelity-activity.js`, shared with the holdings page's paste dialog): `POST /api/portal-portfolio/fidelity/preview` classifies each order (new / already recorded / account not tracked / not filled) and compares cash and share counts; `POST .../fidelity/apply` journals the ticked fills and sets the ticked cash balances. Each fill has a stable `externalId`, so running the sync twice cannot double-record.
+- **Cash**: compared as Fidelity cash + pending activity (unsettled trades) against the book after the new fills. A cash correction is pre-ticked only when that account's share counts all match.
+- **Email follow-up**: when the confirmation email arrives next morning, `RetireConfirmationsAlreadyJournaledAsync` marks lines whose trade is already journaled (same action, price, account, within five days) as "Already recorded" instead of asking for a share count.
+
+### Fidelity automatic sync (saved sign-in)
+
+Menu: *Fidelity trade sync -> Fidelity sign-in...* (`SetupFidelityLoginCommand`, `MainViewModel.FidelityAuto.cs`). Asked for once on first run of this version.
+
+- **What**: with a saved sign-in the app signs in to Fidelity by itself and runs the same orders + positions read as above, with nobody watching, then records the new fills and the cash corrections the dialog would have pre-ticked.
+- **Storage**: `AppSettings.FidelityLogin` (`UsernameProtected`, `PasswordProtected`), DPAPI for the current Windows user, same as the Gmail App Password. Not in the config pushed to labyrinthpark.org, not in exports, never logged.
+- **Sign-in** (`FidelitySyncWindow.SubmitSignInAsync`): on `/prgw/digital/signin/retail`, `#dom-username-input` (or `#dom-select-username` when Fidelity remembers the username), `#dom-pswd-input`, `#dom-login-button`. Text goes in through DevTools `Input.insertText` and Enter, i.e. as keyboard input. This is the only form the app ever fills in on Fidelity.
+- **Schedule** (`FidelityAutoInterval`, New York time, weekdays): every 15 minutes 9:00 to 16:30, hourly to 20:15, nothing overnight or at weekends. Also run at once after a partial-fill or unreadable alert email, and right after a sign-in is saved.
+- **Parked window**: the unattended window sits off screen (tool window, not in Alt+Tab) and is kept alive between runs so the Fidelity session carries over; it is closed out of hours.
+- **Guard rails**: one sign-in attempt per run; a sign-in Fidelity calls wrong sets `SignInRejected` and is never tried again until re-entered; two sign-ins in a row with no clear answer do the same; a security-code prompt brings the window on screen for the owner (the app never answers it) and, if ignored for an hour, pauses automatic runs for two hours; "Remember this device" is pre-ticked on that screen.
+- **Log**: `%APPDATA%/PortfolioWatch/fidelity-auto.log` (page states and outcomes, no secrets).
+- **Relation to the alert emails**: the execution-alert email path still records fills within about two minutes without signing in to anything. This path adds what emails cannot: partial fills, missed emails, and cash that moves without a trade.
+
+### Technical chart and graph signals ("fancy graphs")
+
+- **Open**: click a stock row's graph, or "Open the full chart" in the Momentum popup (`OpenTechnicalChartCommand`, `MainViewModel.Charts.cs`). One window per symbol (`Views/TechnicalChartWindow`), not modal, follows the live price.
+- **What it draws** (`Controls/TechnicalChart.cs`, one custom-rendered element): daily closes with the 12 / 26-day EMAs; the MACD panel (MACD line in the theme's foreground colour, i.e. black on the light theme; signal line red; the gap as bars); the RSI panel with its bands. Range 3M / 6M / 1Y.
+- **Past signals** (`ChartAnalysis.Events`): MACD crosses are triangles on the price line and dots where the two lines meet; RSI events are diamonds (solid = the trigger, leaving a zone; hollow = entering a zone). Green is the buy side, red the sell side. Hovering one shows the date, the close that day, the change since, and what it means.
+- **Trigger prices** (`ChartAnalysis.Levels`): the close at which the NEXT signal fires, drawn as a dashed line with a tag in the right margin when it is near (within 6%, or RSI inside its approach band, or MACD converging) and listed under the chart always. These are exact, not estimates: EMA and Wilder smoothing are linear in the coming close, so `P* = (S - Ef(1-kf) + Es(1-ks)) / (kf - ks)` puts MACD on its signal line, and `d = (n-1)(rL - G)` (up) or `(n-1)(L - G/r)` (down), `r = T/(100-T)`, puts RSI on threshold `T`. "Today's close" when the last bar is today's, otherwise "the next close". Checked against an independent recomputation (gap 0.0000, RSI 30.00 / 70.00).
+- **On the row graphs** (menu: Momentum -> *Show MACD / RSI on the graphs*, `ShowChartSignals`, on by default): `Controls/RowSignalOverlay.cs` draws over the price line in real pixels, reproducing the sparkline converters' mapping: the MACD line and red signal line as hairlines with a dot at each cross (daily values, so only on ranges spanning 12+ trading days; needs 240 px), a small triangle (MACD cross) or diamond (RSI trigger) on the price line at every past signal (needs 170 px), and a short dashed line at the right-hand end at each near trigger price, with the price printed (needs 320 px; a price off the graph's range is named at the top or bottom edge with an arrow). The element takes no mouse input; `MainWindow.FillSignalTooltip` asks it `EventAt` / `LevelAt` and the graph tooltip shows that signal in full (what, date, close, change since, meaning).
+- **Ranges**: 3M and 6M were added between 30D and 1Y (`3mo`, `6mo`: daily bars; volume bucketed daily / weekly). The site's display-config whitelist accepts them (site commit be785c2). Daily closes for the indicators are now fetched for two years so a one-year graph has MACD from its first bar.
+- **Chart window placement**: the main window is always-on-top, so the chart opens beside it when the screen has room and is itself always-on-top when it does not; either way it is raised above the foreground app when opened.
+- **Wording**: these are what the indicators say ("buy signal" is the textbook name of the event), not advice. The window says so.
+- **Checking a change**: `PortfolioWatch.exe --render-chart SYMBOL out.png [bars] [hoverX,hoverY]` (`Helpers/ChartRenderHarness.cs`) draws the window to a PNG without starting the app, plus `out.png.row.png` (the row graph overlay, 5x) and `out.png.txt` (levels and recent events).
+- **Signal strength** (`SignalStrength` in `Helpers/ChartAnalysis.cs`): every signal is rated by whether the other indicator agrees, because a MACD cross on its own misfires often. MACD buy cross, scored on three things (sells mirror it): (1) washed out going in: lowest RSI of the previous 10 bars oversold = 2 points, within the approach band = 1, within twice the band = 0.5; (2) not already run: RSI on the day within twice the band of oversold = +1, under 50 = +0.5, over 60 = -1; (3) MACD line below zero at the cross = +0.5. Strong is 2.5+, Moderate 1.5+, else Weak. The row chip rates a cross from the last three days as the setup stands today, so the rating fades as the move runs; the row's RSI readout shows the recent extreme being judged ("RSI 48 (low 27)"). History: v1 looked back only (Strong beside a neutral RSI with nothing on the row to explain it); v2 used only the day's RSI (too strict: MACD lags, so almost nothing could be Strong); v3 is this combination, at Jon's request that it be correct rather than either of our first ideas. RSI trigger (leaving a zone): Strong when MACD already confirms (right side of its signal line, or crossed within 5 bars), else Moderate. RSI entering a zone is a heads-up and always Weak. Strong signals are drawn larger with a ring (and a BUY / SELL tag on the full chart), weak ones small and faint; trigger prices carry a star when strong; the row chip reads "★ MACD ▲ today" or "MACD ▲ today · weak"; hover cards give the reason ("RSI was oversold (27) 6 trading days earlier; it was 46 at the cross; MACD is turning up from below zero"). A weak cross is demoted to a heads-up alert; a strong one is announced as STRONG.
+- **Hairlines on 1D / 5D**: a daily MACD is a single point on a one-day graph, so there the hairlines are the MACD of the graph's own 5- or 15-minute bars (fainter, no cross dots; the buy / sell signals stay the daily ones). The tooltip says which kind is showing. Width thresholds: markers 100, hairlines 130, printed trigger prices 250.
+- **Fidelity session across restarts**: after each successful unattended run the session cookies are saved DPAPI-encrypted (`%APPDATA%/PortfolioWatch/fidelity-session.dat`) and restored once at the next start if under 40 minutes old, so updating the app does not cost an authenticator code.

@@ -98,6 +98,7 @@ namespace PortfolioWatch
         private PopupController _optionsController = null!;
         private PopupController _insiderController = null!;
         private PopupController _rVolController = null!;
+        private PopupController _momentumController = null!;
 
         public static readonly DependencyProperty IsPinnedProperty =
             DependencyProperty.Register("IsPinned", typeof(bool), typeof(MainWindow), new PropertyMetadata(false));
@@ -125,7 +126,7 @@ namespace PortfolioWatch
                     // If mouse is over any notification popup, don't hide
                     if (NewsPopup.IsMouseOver || EarningsPopup.IsMouseOver || 
                         OptionsPopup.IsMouseOver || InsiderPopup.IsMouseOver || 
-                        RVolPopup.IsMouseOver)
+                        RVolPopup.IsMouseOver || MomentumPopup.IsMouseOver)
                     {
                         return;
                     }
@@ -170,6 +171,21 @@ namespace PortfolioWatch
             _optionsController = new PopupController(OptionsPopup, 400);
             _insiderController = new PopupController(InsiderPopup, 400);
             _rVolController = new PopupController(RVolPopup, 400);
+            _momentumController = new PopupController(MomentumPopup, 400);
+
+            // Flag popups are separate top-level windows (StaysOpen). If the main window hides
+            // (auto-hide, pin toggle, tray) while one is pinned open by a click, it would linger
+            // over other apps. Close every popup whenever this window stops being visible.
+            IsVisibleChanged += (s, e) => { if (e.NewValue is bool visible && !visible) CloseAllFlagPopups(); };
+            Closing += (s, e) => CloseAllFlagPopups();
+        }
+
+        private void CloseAllFlagPopups()
+        {
+            foreach (var popup in new[] { NewsPopup, EarningsPopup, OptionsPopup, InsiderPopup, RVolPopup, MomentumPopup })
+            {
+                try { if (popup != null && popup.IsOpen) popup.IsOpen = false; } catch { }
+            }
         }
 
         private void TopmostTimer_Tick(object? sender, EventArgs e)
@@ -184,7 +200,11 @@ namespace PortfolioWatch
             if (App.CurrentApp.FloatingWindow?.IsContextMenuOpen == true) return;
 
             // Don't enforce topmost if any popup is open (to prevent z-fighting)
-            if (NewsPopup.IsOpen || EarningsPopup.IsOpen || OptionsPopup.IsOpen || InsiderPopup.IsOpen || RVolPopup.IsOpen) return;
+            if (NewsPopup.IsOpen || EarningsPopup.IsOpen || OptionsPopup.IsOpen || InsiderPopup.IsOpen || RVolPopup.IsOpen || MomentumPopup.IsOpen) return;
+
+            // Stand down while a full-screen topmost overlay from another process is in the
+            // foreground (Snipping Tool Win+Shift+S, other capture tools, full-screen video).
+            if (Helpers.ForegroundOverlay.IsFullScreenOverlayActive()) return;
 
             // Only enforce topmost if we are visible and not minimized
             if (this.Visibility == Visibility.Visible && this.WindowState != WindowState.Minimized)
@@ -821,6 +841,29 @@ namespace PortfolioWatch
             }
         }
 
+        // Approximate US trading days that fit in one of Yahoo's per-bar intervals
+        // for the given range. Used to scale the 100-day daily-average volume to a
+        // per-bar baseline so the hover tooltip can express volume as a multiple
+        // of the moving average (e.g. 1.23x avg). Mirrors the bucket-baseline
+        // logic in SparklineVolumeBaseConverter but for the raw Yahoo bar size,
+        // not the aggregated bucket size, since the tooltip shows the data point
+        // sitting under the cursor.
+        private static double TradingDaysPerYahooBar(string selectedRange)
+        {
+            switch (selectedRange)
+            {
+                case "1d":  return 1.0 / 78.0;       // 5m bar -> 78 bars per trading day
+                case "5d":  return 1.0 / 26.0;       // 15m bar -> 26 bars per trading day
+                case "1mo": return 1.0 / 6.5;        // 60m bar -> 6.5 bars per trading day
+                case "3mo":
+                case "6mo":
+                case "1y":  return 1.0;              // 1d bar
+                case "5y":  return 5.0;              // 1wk bar (~5 trading days)
+                case "10y": return 21.0;             // 1mo bar (~21 trading days)
+                default:    return 1.0 / 78.0;
+            }
+        }
+
         private void Graph_MouseMove(object sender, MouseEventArgs e)
         {
             if (sender is FrameworkElement element)
@@ -833,6 +876,97 @@ namespace PortfolioWatch
         private void Graph_MouseLeave(object sender, MouseEventArgs e)
         {
             GraphTooltip.IsOpen = false;
+        }
+
+        // A click (not the end of a row drag) on a stock's graph opens its full MACD / RSI chart.
+        private void Graph_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+        {
+            if (sender is not FrameworkElement element || element.DataContext is not Models.Stock stock) return;
+            Point now = e.GetPosition(null);
+            if (Math.Abs(now.X - _startPoint.X) > SystemParameters.MinimumHorizontalDragDistance || Math.Abs(now.Y - _startPoint.Y) > SystemParameters.MinimumVerticalDragDistance) return;
+            GraphTooltip.IsOpen = false;
+            if (DataContext is ViewModels.MainViewModel vm) vm.OpenTechnicalChartCommand.Execute(stock);
+        }
+
+        private void MomentumChartLink_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+        {
+            if (sender is FrameworkElement element && element.DataContext is Models.Stock stock && DataContext is ViewModels.MainViewModel vm)
+            {
+                MomentumPopup.IsOpen = false;
+                vm.OpenTechnicalChartCommand.Execute(stock);
+            }
+        }
+
+        /// <summary>
+        /// The MACD / RSI part of the graph tooltip. When the pointer is on a signal marker
+        /// or a trigger-price line (the overlay knows where it drew them) it shows that one
+        /// in full: what, when, at what price, what it means. Otherwise it lists the prices
+        /// to watch.
+        /// </summary>
+        private void FillSignalTooltip(object context, FrameworkElement target, Point mousePos)
+        {
+            TooltipSignals.Inlines.Clear();
+            if (context is Models.Stock stock && stock.ChartSignals is { } signals && DataContext is ViewModels.MainViewModel vm)
+            {
+                var buy = (Brush)Application.Current.Resources["PositiveColorBrush"];
+                var sell = (Brush)Application.Current.Resources["NegativeColorBrush"];
+                var fg = (Brush)Application.Current.Resources["PrimaryForegroundBrush"];
+                var dim = (Brush)Application.Current.Resources["SecondaryForegroundBrush"];
+                void Line(string text, Brush brush, bool bold = false)
+                {
+                    if (TooltipSignals.Inlines.Count > 0) TooltipSignals.Inlines.Add(new LineBreak());
+                    TooltipSignals.Inlines.Add(new Run(text) { Foreground = brush, FontWeight = bold ? FontWeights.SemiBold : FontWeights.Normal });
+                }
+
+                void Strength(Helpers.SignalStrength strength, string note, Brush side)
+                {
+                    string word = strength == Helpers.SignalStrength.Strong ? "★ STRONG" : strength == Helpers.SignalStrength.Weak ? "Weak" : "Moderate";
+                    Line($"{word}: {note}.", strength == Helpers.SignalStrength.Strong ? side : dim, strength == Helpers.SignalStrength.Strong);
+                }
+
+                var overlay = vm.ShowChartSignals ? (target as Panel)?.Children.OfType<Controls.RowSignalOverlay>().FirstOrDefault() : null;
+                var ev = overlay?.EventAt(mousePos);
+                var level = ev == null ? overlay?.LevelAt(mousePos) : null;
+
+                if (ev != null)
+                {
+                    bool isBuy = ev.Side == Helpers.MomentumSide.Buy;
+                    double since = ev.Price > 0 ? (signals.LastPrice - ev.Price) / ev.Price : 0;
+                    string kind = ev.IsTrigger ? (isBuy ? "buy signal" : "sell signal") : (isBuy ? "buy zone" : "sell zone");
+                    Line($"{(isBuy ? "▲" : "▼")} {ev.Title} · {kind}", isBuy ? buy : sell, true);
+                    Line($"{ev.Date:ddd, MMM d} · closed at {ev.Price:C2}", fg);
+                    Line($"Since then {since * 100:+0.0;-0.0;0.0}% (now {signals.LastPrice:C2})", dim);
+                    Strength(ev.Strength, ev.StrengthNote, isBuy ? buy : sell);
+                    Line(ev.Detail, dim);
+                }
+                else if (level != null)
+                {
+                    bool isBuy = level.Side == Helpers.MomentumSide.Buy;
+                    string how = level.Active ? "now" : (level.Distance * 100).ToString("+0.0;-0.0;0.0") + "% from here";
+                    Line($"{(isBuy ? "▲ BUY" : "▼ SELL")} {level.Price:C2} · {level.Title}", isBuy ? buy : sell, true);
+                    Line($"{char.ToUpper(level.Rule[0])}{level.Rule.Substring(1)} ({how})", fg);
+                    Strength(level.Strength, level.StrengthNote, isBuy ? buy : sell);
+                    Line(level.Detail, dim);
+                }
+                else
+                {
+                    if (vm.ShowChartSignals)
+                    {
+                        foreach (var near in signals.Levels.Where(l => l.IsNear).Take(3))
+                        {
+                            bool isBuy = near.Side == Helpers.MomentumSide.Buy;
+                            string how = near.Active ? "now" : (near.Distance * 100).ToString("+0.0;-0.0;0.0") + "%";
+                            string rated = near.Strength == Helpers.SignalStrength.Strong ? "★ STRONG " : near.Strength == Helpers.SignalStrength.Weak ? "weak " : string.Empty;
+                            Line($"{rated}{(isBuy ? "BUY" : "SELL")} {(near.Above ? "above" : "below")} {near.Price:C2} · {near.Title} ({how})",
+                                 near.Strength == Helpers.SignalStrength.Weak ? dim : (isBuy ? buy : sell), near.Strength == Helpers.SignalStrength.Strong);
+                        }
+                        if (overlay?.LinesKind == "daily") Line("Thin lines: daily MACD (light) and its signal line (red)", dim);
+                        else if (overlay?.LinesKind == "bars") Line("Thin lines: MACD of this graph's own bars (within the day)", dim);
+                    }
+                    Line("Click for the full MACD / RSI chart", dim);
+                }
+            }
+            TooltipSignals.Visibility = TooltipSignals.Inlines.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
         }
 
         private void Pie_MouseEnter(object sender, MouseEventArgs e)
@@ -860,9 +994,15 @@ namespace PortfolioWatch
 
             List<double>? history = null;
             List<DateTime>? timestamps = null;
+            List<double>? volumes = null;
             double dayProgress = 0;
             double previousClose = 0;
             string selectedRange = "1d";
+            // Per-bar baseline: relativeStrength = volumes[i] / volumeBaseline.
+            // For per-stock charts this is HundredDayAverageVolume scaled to the
+            // current Yahoo bar interval. For the portfolio chart at 1D the data
+            // source IntradayPortfolioVolumeRatio is already a ratio (baseline 1.0).
+            double volumeBaseline = 0;
 
             if (DataContext is ViewModels.MainViewModel mainVm)
             {
@@ -875,6 +1015,19 @@ namespace PortfolioWatch
                 timestamps = stock.Timestamps;
                 dayProgress = stock.DayProgress;
                 previousClose = stock.PreviousClose;
+                // Indexes (^GSPC, ^DJI, ^IXIC, etc.) have no volume bars on
+                // their charts because Yahoo reports nonsense aggregates for the
+                // index symbol itself. Keep tooltip parity with the chart: skip
+                // populating volumes/baseline so the blue line stays hidden.
+                bool isIndex = !string.IsNullOrEmpty(stock.Symbol) && stock.Symbol.StartsWith("^");
+                if (!isIndex)
+                {
+                    volumes = stock.Volume;
+                    if (stock.HundredDayAverageVolume > 0)
+                    {
+                        volumeBaseline = stock.HundredDayAverageVolume * TradingDaysPerYahooBar(selectedRange);
+                    }
+                }
             }
             else if (context is ViewModels.MainViewModel vm)
             {
@@ -882,6 +1035,15 @@ namespace PortfolioWatch
                 timestamps = vm.PortfolioTimestamps;
                 dayProgress = vm.PortfolioDayProgress;
                 previousClose = vm.PortfolioPreviousClose;
+                // The portfolio aggregate volume only exists for the intraday
+                // ratio series; PortfolioTimestamps == IntradayPortfolioTimestamps
+                // when SelectedRange == "1d", so the indices line up. For other
+                // ranges we leave volumes null and skip the volume tooltip.
+                if (selectedRange == "1d")
+                {
+                    volumes = vm.IntradayPortfolioVolumeRatio;
+                    volumeBaseline = vm.IntradayPortfolioVolumeBaseline;
+                }
             }
 
             if (history == null || history.Count == 0 || dayProgress <= 0)
@@ -906,71 +1068,12 @@ namespace PortfolioWatch
             }
             else
             {
-                // Time-based logic for historical ranges
-                DateTime endTime = timestamps.Last();
-                DateTime startTime;
-
-                switch (selectedRange)
-                {
-                    case "5d": startTime = endTime.AddDays(-5); break;
-                    case "1mo": startTime = endTime.AddMonths(-1); break;
-                    case "1y": startTime = endTime.AddYears(-1); break;
-                    case "5y": startTime = endTime.AddYears(-5); break;
-                    case "10y": startTime = endTime.AddYears(-10); break;
-                    default: startTime = timestamps.First(); break;
-                }
-
-                double totalSeconds = (endTime - startTime).TotalSeconds;
-                if (totalSeconds <= 0) totalSeconds = 1;
-
-                double hoverSeconds = relativeX * totalSeconds;
-                
-                if (double.IsNaN(hoverSeconds) || double.IsInfinity(hoverSeconds))
-                {
-                    GraphTooltip.IsOpen = false;
-                    return;
-                }
-
-                DateTime hoverTime;
-                try
-                {
-                    hoverTime = startTime.AddSeconds(hoverSeconds);
-                }
-                catch
-                {
-                    GraphTooltip.IsOpen = false;
-                    return;
-                }
-
-                // If hovering before the first data point, show nothing
-                if (hoverTime < timestamps.First())
-                {
-                    GraphTooltip.IsOpen = false;
-                    return;
-                }
-
-                // Find closest timestamp
-                int binaryIndex = timestamps.BinarySearch(hoverTime);
-                if (binaryIndex >= 0)
-                {
-                    index = binaryIndex;
-                }
-                else
-                {
-                    // ~binaryIndex is the index of the next larger element
-                    int nextIndex = ~binaryIndex;
-                    int prevIndex = nextIndex - 1;
-
-                    if (prevIndex < 0) index = nextIndex;
-                    else if (nextIndex >= timestamps.Count) index = prevIndex;
-                    else
-                    {
-                        // Check which is closer
-                        double diffPrev = (hoverTime - timestamps[prevIndex]).TotalSeconds;
-                        double diffNext = (timestamps[nextIndex] - hoverTime).TotalSeconds;
-                        index = (diffPrev < diffNext) ? prevIndex : nextIndex;
-                    }
-                }
+                // Non-1D: index-based mapping mirrors SparklineConverter's
+                // index-based spacing (each Yahoo bar gets equal width on the
+                // chart). Time-based mapping has been replaced because Yahoo
+                // only returns bars during trading hours/days and the chart
+                // compresses out the closed-market gaps.
+                index = (int)Math.Round(relativeX * (history.Count - 1));
             }
 
             // Clamp index
@@ -1014,6 +1117,31 @@ namespace PortfolioWatch
             {
                 TooltipTime.Visibility = Visibility.Collapsed;
             }
+
+            // Volume relative-strength: 1.00 = exactly the 100-day moving average
+            // for a bar of equivalent duration. Hidden when no volume data is
+            // available (e.g. indexes which Yahoo reports 0 volume for, or the
+            // portfolio chart at non-1D where no aggregate volume exists).
+            if (volumes != null && index < volumes.Count && volumeBaseline > 0)
+            {
+                double rawVolume = volumes[index];
+                if (rawVolume > 0)
+                {
+                    double ratio = rawVolume / volumeBaseline;
+                    TooltipVolume.Text = $"{ratio:0.00}\u00d7 avg vol";
+                    TooltipVolume.Visibility = Visibility.Visible;
+                }
+                else
+                {
+                    TooltipVolume.Visibility = Visibility.Collapsed;
+                }
+            }
+            else
+            {
+                TooltipVolume.Visibility = Visibility.Collapsed;
+            }
+
+            FillSignalTooltip(context, target, mousePos);
 
             GraphTooltip.PlacementTarget = target;
             GraphTooltip.Placement = PlacementMode.Relative;
@@ -1173,6 +1301,36 @@ namespace PortfolioWatch
         private void RVolPopup_MouseLeave(object sender, MouseEventArgs e)
         {
             _rVolController.OnMouseLeavePopup();
+        }
+
+        private void MomentumFlag_MouseEnter(object sender, MouseEventArgs e)
+        {
+            if (sender is FrameworkElement element && element.DataContext is Models.Stock stock)
+                _momentumController.OnMouseEnterTarget(element, stock);
+        }
+
+        private void MomentumFlag_MouseLeave(object sender, MouseEventArgs e)
+        {
+            _momentumController.OnMouseLeaveTarget();
+        }
+
+        private void MomentumFlag_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+        {
+            if (sender is FrameworkElement element && element.DataContext is Models.Stock stock)
+            {
+                _momentumController.OnMouseLeftButtonDownTarget(element, stock);
+                e.Handled = true;
+            }
+        }
+
+        private void MomentumPopup_MouseEnter(object sender, MouseEventArgs e)
+        {
+            _momentumController.OnMouseEnterPopup();
+        }
+
+        private void MomentumPopup_MouseLeave(object sender, MouseEventArgs e)
+        {
+            _momentumController.OnMouseLeavePopup();
         }
 
         private void TaxPie_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
@@ -1344,6 +1502,13 @@ namespace PortfolioWatch
 
             private void CloseTimer_Tick(object? sender, EventArgs e)
             {
+                // The anchor element (or its window) went away: close unconditionally.
+                if (_popup.PlacementTarget is FrameworkElement anchor && !anchor.IsVisible)
+                {
+                    _popup.IsOpen = false;
+                    _closeTimer.Stop();
+                    return;
+                }
                 if (_popup.IsMouseOver) return;
 
                 if (_popup.PlacementTarget is FrameworkElement target)

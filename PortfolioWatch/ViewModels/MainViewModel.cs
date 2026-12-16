@@ -128,6 +128,581 @@ namespace PortfolioWatch.ViewModels
         [ObservableProperty]
         private double _intradayPortfolioDayProgress;
 
+        // --- Volume Tracking (1D Intraday only) ---
+        // Per-stock relative volume aggregated to a portfolio-wide ratio:
+        // ratio[t] = Σᵢ (wᵢ × volᵢ[t] / baselineᵢ)  where wᵢ = (sharesᵢ × priceᵢ) / Σ(sharesⱼ × priceⱼ)
+        // The flat dashed baseline for the portfolio chart is always 1.0
+        // (a portfolio at "average" volume across all components reads 1.0).
+        [ObservableProperty]
+        private System.Collections.Generic.List<double> _intradayPortfolioVolumeRatio = new();
+
+        public double IntradayPortfolioVolumeBaseline => 1.0;
+
+        // --- Momentum (RSI / MACD) alerts ---
+        [ObservableProperty]
+        private bool _momentumAlertsEnabled = true;
+
+        [ObservableProperty]
+        private bool _momentumAlertOnApproach = true;
+
+        [ObservableProperty]
+        private bool _momentumAlertHeldOnly = false;
+
+        [ObservableProperty]
+        [NotifyPropertyChangedFor(nameof(MomentumThresholdsDisplay))]
+        private double _rsiOversold = 30;
+
+        [ObservableProperty]
+        [NotifyPropertyChangedFor(nameof(MomentumThresholdsDisplay))]
+        private double _rsiOverbought = 70;
+
+        public string MomentumThresholdsDisplay => $"RSI thresholds: {RsiOversold:0} buy / {RsiOverbought:0} sell...";
+
+        public System.Collections.ObjectModel.ObservableCollection<MomentumAlert> MomentumAlerts { get; } = new();
+
+        public bool HasMomentumAlerts => MomentumAlerts.Count > 0;
+
+        private readonly HashSet<string> _firedMomentumAlertKeys = new HashSet<string>();
+
+        partial void OnMomentumAlertsEnabledChanged(bool value) { if (!_isLoading) SaveStocks(); }
+        partial void OnMomentumAlertOnApproachChanged(bool value) { if (!_isLoading) SaveStocks(); }
+        partial void OnMomentumAlertHeldOnlyChanged(bool value) { if (!_isLoading) SaveStocks(); }
+
+        private void ApplyMomentumConfig()
+        {
+            var cfg = Stock.MomentumConfig;
+            cfg.RsiOversold = RsiOversold;
+            cfg.RsiOverbought = RsiOverbought;
+            cfg.RsiApproachBand = _settingsService.CurrentSettings.RsiApproachBand;
+        }
+
+        private void OnMomentumSignal(Stock stock, Helpers.MomentumEvent ev)
+        {
+            // Raised on a background thread by StockService.
+            System.Windows.Application.Current?.Dispatcher.BeginInvoke(() =>
+            {
+                try
+                {
+                    if (_isLoading) return;
+                    if (!MomentumAlertsEnabled) return;
+                    if (ev.IsHeadsUp && !MomentumAlertOnApproach) return;
+                    if (MomentumAlertHeldOnly && stock.Shares <= 0) return;
+
+                    // The same symbol can live in several tabs (separate Stock objects). Alert once per
+                    // symbol per event per day, not once per object.
+                    string dedupKey = $"{stock.Symbol}|{ev.Kind}|{DateTime.Now:yyyyMMdd}";
+                    if (!_firedMomentumAlertKeys.Add(dedupKey)) return;
+
+                    var alert = new MomentumAlert
+                    {
+                        Time = DateTime.Now,
+                        Symbol = stock.Symbol,
+                        Title = ev.Title,
+                        Detail = ev.Detail,
+                        Side = ev.Side.ToString(),
+                        IsHeadsUp = ev.IsHeadsUp,
+                        Price = stock.Price > 0 ? (double)stock.Price : null,
+                        Rsi = stock.Rsi,
+                        HeldShares = stock.Shares > 0 ? (double)stock.Shares : null
+                    };
+
+                    MomentumAlerts.Insert(0, alert);
+                    while (MomentumAlerts.Count > 200) MomentumAlerts.RemoveAt(MomentumAlerts.Count - 1);
+                    OnPropertyChanged(nameof(HasMomentumAlerts));
+                    SaveStocks();
+
+                    QueueAlertToast(alert);
+                }
+                catch (Exception ex)
+                {
+                    System.Diagnostics.Debug.WriteLine($"Momentum alert handling failed: {ex}");
+                }
+            });
+        }
+
+        // ── Batched toasts ───────────────────────────────────────────────────
+        // One balloon per burst instead of one per event. Alerts queue for a short
+        // settle time (market open fires a dozen within a minute), and while nobody
+        // is at the keyboard they keep accumulating, so sitting down in the morning
+        // shows a single digest of everything since you left.
+        private const int DigestSettleSeconds = 25;
+        private const int PresenceIdleSeconds = 120;
+        private readonly List<MomentumAlert> _pendingToasts = new List<MomentumAlert>();
+        private DateTime _pendingSince;
+        private DateTime _lastQueuedAt;
+        private DispatcherTimer? _digestTimer;
+
+        private void QueueAlertToast(MomentumAlert alert)
+        {
+            if (_pendingToasts.Count == 0) _pendingSince = DateTime.Now;
+            _pendingToasts.Add(alert);
+            _lastQueuedAt = DateTime.Now;
+            if (_digestTimer == null)
+            {
+                _digestTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
+                _digestTimer.Tick += (s, e) => FlushAlertToastsIfReady();
+            }
+            if (!_digestTimer.IsEnabled) _digestTimer.Start();
+        }
+
+        private void FlushAlertToastsIfReady()
+        {
+            try
+            {
+                if (_pendingToasts.Count == 0) { _digestTimer?.Stop(); return; }
+                if ((DateTime.Now - _lastQueuedAt).TotalSeconds < DigestSettleSeconds) return;
+                if (!UserPresence.IsPresent(PresenceIdleSeconds)) return; // hold until they are back
+
+                var batch = _pendingToasts.OrderBy(a => a.IsHeadsUp).ThenBy(a => a.Symbol).ToList();
+                _pendingToasts.Clear();
+                _digestTimer?.Stop();
+
+                if (batch.Count == 1)
+                {
+                    var a = batch[0];
+                    string body = $"{a.PriceDisplay}  {a.RsiDisplay}{a.HeldNote}\n{a.Detail}";
+                    App.CurrentApp.ShowNotification($"{a.Icon} {a.Symbol}: {a.Title}", body, isWarning: !a.IsHeadsUp && a.Side == "Sell", () => ShowMomentumAlerts());
+                    return;
+                }
+
+                int firm = batch.Count(a => !a.IsHeadsUp), heads = batch.Count - firm;
+                int buys = batch.Count(a => a.Side == "Buy"), sells = batch.Count - buys;
+                string since = _pendingSince.Date == DateTime.Today ? _pendingSince.ToString("h:mm tt") : _pendingSince.ToString("ddd h:mm tt");
+                string header = $"📣 {batch.Count} momentum signals since {since}";
+                var bits = new List<string>();
+                if (firm > 0) bits.Add($"{firm} signal{(firm == 1 ? "" : "s")}");
+                if (heads > 0) bits.Add($"{heads} heads-up");
+                bits.Add($"🧊 {buys} buy-side · 🔥 {sells} sell-side");
+                App.CurrentApp.ShowAlertDigest(batch, header, string.Join(" · ", bits), () => ShowMomentumAlerts());
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"Alert digest failed: {ex}");
+            }
+        }
+
+        [RelayCommand]
+        private void EditMomentumThresholds()
+        {
+            var inputWindow = new InputWindow(
+                "Enter the RSI buy and sell thresholds, separated by a comma (oversold first). Standard values are 30,70.",
+                "RSI Thresholds",
+                $"{RsiOversold:0},{RsiOverbought:0}",
+                input =>
+                {
+                    var parts = input.Split(',');
+                    if (parts.Length != 2) return "Enter two numbers separated by a comma, e.g. 30,70";
+                    if (!double.TryParse(parts[0].Trim(), out double lo) || !double.TryParse(parts[1].Trim(), out double hi)) return "Both values must be numbers.";
+                    if (lo < 1 || hi > 99 || lo >= hi) return "Oversold must be below overbought, both between 1 and 99.";
+                    return null;
+                });
+
+            if (ShowDialog(inputWindow) == true && !string.IsNullOrWhiteSpace(inputWindow.InputText))
+            {
+                var parts = inputWindow.InputText.Split(',');
+                if (parts.Length == 2 && double.TryParse(parts[0].Trim(), out double lo) && double.TryParse(parts[1].Trim(), out double hi) && lo < hi)
+                {
+                    RsiOversold = lo;
+                    RsiOverbought = hi;
+                    ApplyMomentumConfig();
+                    SaveStocks();
+                    // Re-evaluate every stock against the new thresholds (no alerts are re-fired for
+                    // events already recorded today thanks to per-day de-duplication).
+                    foreach (var tab in Tabs)
+                    {
+                        foreach (var s in tab.Stocks) { try { s.RecalculateMomentum(); } catch { } }
+                    }
+                }
+            }
+        }
+
+        // --- Fidelity trade-confirmation sync (Gmail IMAP) ---
+        private readonly FidelityMailService _fidelityMail = new FidelityMailService();
+        private DispatcherTimer? _fidelityMailTimer;
+
+        [ObservableProperty]
+        private bool _fidelityMailEnabled;
+
+        [ObservableProperty]
+        private string _fidelityMailStatus = "Gmail not connected";
+
+        [ObservableProperty]
+        private bool _isFidelityMailChecking;
+
+        public System.Collections.ObjectModel.ObservableCollection<FidelityTradeConfirmation> FidelityTrades { get; } = new();
+        public bool HasFidelityTrades => FidelityTrades.Count > 0;
+        public int PendingFidelityTradeCount => FidelityTrades.Count(t => t.IsPending);
+        public string PendingFidelityTradesMenuHeader => PendingFidelityTradeCount > 0 ? $"Review trades ({PendingFidelityTradeCount} pending)..." : "Review trades...";
+        public IEnumerable<PortfolioTabViewModel> EditableTabs => Tabs.Where(t => !t.IsAddButton);
+        public bool IsFidelityMailConfigured
+        {
+            get
+            {
+                var fm = _settingsService.CurrentSettings.FidelityMail;
+                return !string.IsNullOrEmpty(fm.GmailAddress) && !string.IsNullOrEmpty(fm.AppPasswordProtected);
+            }
+        }
+
+        partial void OnFidelityMailEnabledChanged(bool value)
+        {
+            if (_isLoading) return;
+            _settingsService.CurrentSettings.FidelityMail.Enabled = value;
+            SaveStocks();
+            if (value)
+            {
+                if (!IsFidelityMailConfigured) SetupFidelityMail();
+                else _ = CheckFidelityMailAsync(manual: false);
+            }
+        }
+
+        private void RaiseFidelityTradeCounts()
+        {
+            OnPropertyChanged(nameof(HasFidelityTrades));
+            OnPropertyChanged(nameof(PendingFidelityTradeCount));
+            OnPropertyChanged(nameof(PendingFidelityTradesMenuHeader));
+        }
+
+        private void LoadFidelityMail(AppSettings settings)
+        {
+            var fm = settings.FidelityMail ??= new FidelityMailSettings();
+            FidelityMailEnabled = fm.Enabled;
+            FidelityMailStatus = !IsFidelityMailConfigured ? "Gmail not connected"
+                               : string.IsNullOrEmpty(fm.LastStatus) ? "Connected" : fm.LastStatus;
+
+            FidelityTrades.Clear();
+            foreach (var t in fm.Trades.OrderBy(t => t.IsPending ? 0 : 1).ThenByDescending(t => t.EmailDate).Take(100))
+            {
+                AttachTradeRow(t);
+                FidelityTrades.Add(t);
+            }
+            RaiseFidelityTradeCounts();
+
+            if (_fidelityMailTimer == null)
+            {
+                // Two minutes: an execution alert lands within a minute of the fill, and the
+                // point of reading it is that the trade shows up while it is still news.
+                _fidelityMailTimer = new DispatcherTimer { Interval = TimeSpan.FromMinutes(2) };
+                _fidelityMailTimer.Tick += async (s, e) => await CheckFidelityMailAsync(manual: false);
+                _fidelityMailTimer.Start();
+
+                // First check shortly after startup so new confirmations show up without waiting 10 minutes.
+                var firstCheck = new DispatcherTimer { Interval = TimeSpan.FromSeconds(45) };
+                firstCheck.Tick += async (s, e) => { firstCheck.Stop(); await CheckFidelityMailAsync(manual: false); };
+                firstCheck.Start();
+            }
+        }
+
+        private void AttachTradeRow(FidelityTradeConfirmation trade)
+        {
+            trade.PropertyChanged -= TradeRow_PropertyChanged;
+            trade.PropertyChanged += TradeRow_PropertyChanged;
+            RefreshTradeRow(trade);
+        }
+
+        private void TradeRow_PropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+        {
+            if (sender is FidelityTradeConfirmation t && (e.PropertyName == nameof(FidelityTradeConfirmation.Symbol) || e.PropertyName == nameof(FidelityTradeConfirmation.TabId)))
+            {
+                RefreshTradeRow(t);
+            }
+        }
+
+        private void RefreshTradeRow(FidelityTradeConfirmation trade)
+        {
+            var tab = Tabs.FirstOrDefault(t => !t.IsAddButton && t.Id == trade.TabId);
+            string symbol = (trade.Symbol ?? string.Empty).Trim().ToUpperInvariant();
+            if (tab == null) { trade.CurrentSharesDisplay = "choose a tab"; return; }
+            if (string.IsNullOrEmpty(symbol)) { trade.CurrentSharesDisplay = "symbol?"; return; }
+            var stock = tab.Stocks.FirstOrDefault(s => s.Symbol.Equals(symbol, StringComparison.OrdinalIgnoreCase));
+            trade.CurrentSharesDisplay = stock == null
+                ? (trade.IsSell ? $"{symbol} not in {tab.Name}" : $"new to {tab.Name}")
+                : $"now {stock.Shares:0.####} sh";
+        }
+
+        private void SyncFidelityMailToSettings(AppSettings settings)
+        {
+            var fm = settings.FidelityMail ??= new FidelityMailSettings();
+            fm.Enabled = FidelityMailEnabled;
+            fm.Trades = FidelityTrades.ToList();
+        }
+
+        private async Task CheckFidelityMailAsync(bool manual)
+        {
+            var fm = _settingsService.CurrentSettings.FidelityMail;
+            if (!manual && !FidelityMailEnabled) return;
+            if (!IsFidelityMailConfigured)
+            {
+                FidelityMailStatus = "Gmail not connected";
+                if (manual) SetupFidelityMail();
+                return;
+            }
+            if (IsFidelityMailChecking) return;
+
+            IsFidelityMailChecking = true;
+            FidelityMailStatus = "Checking Gmail...";
+            try
+            {
+                string password = FidelityMailService.Unprotect(fm.AppPasswordProtected);
+                if (string.IsNullOrEmpty(password))
+                {
+                    FidelityMailStatus = "Stored App Password could not be read. Reconnect Gmail.";
+                    return;
+                }
+
+                // First run looks back a week; afterwards overlap two days to be safe (Message-Ids de-dup).
+                DateTime since = fm.LastCheckedUtc == DateTime.MinValue ? DateTime.UtcNow.AddDays(-7) : fm.LastCheckedUtc.AddDays(-2);
+                var processed = new HashSet<string>(fm.ProcessedMessageIds);
+                var result = await Task.Run(() => _fidelityMail.FetchNewConfirmationsAsync(fm.GmailAddress, password, since, processed));
+
+                if (result.Error != null)
+                {
+                    FidelityMailStatus = result.Error;
+                    fm.LastStatus = result.Error;
+                    if (manual) new ConfirmationWindow("Gmail", result.Error, isAlert: true, icon: "⚠️").ShowDialog();
+                    return;
+                }
+
+                fm.LastCheckedUtc = DateTime.UtcNow;
+                foreach (var id in result.SeenMessageIds) if (!fm.ProcessedMessageIds.Contains(id)) fm.ProcessedMessageIds.Add(id);
+
+                // Real-time execution alerts are complete, so they are recorded right here with
+                // nobody watching. Their ids are only marked processed once that has worked;
+                // a failure (site unreachable) leaves them to be picked up on the next check.
+                if (await ApplyExecutionAlertsAsync(result))
+                    foreach (var id in result.AlertMessageIds) if (!fm.ProcessedMessageIds.Contains(id)) fm.ProcessedMessageIds.Add(id);
+                if (fm.ProcessedMessageIds.Count > 500) fm.ProcessedMessageIds.RemoveRange(0, fm.ProcessedMessageIds.Count - 500);
+
+                var allStocks = Tabs.Where(t => !t.IsAddButton).SelectMany(t => t.Stocks).ToList();
+                foreach (var trade in result.Trades.OrderBy(t => t.EmailDate))
+                {
+                    if (fm.AccountTabMap.TryGetValue(trade.AccountSuffix, out var tabId) && Tabs.Any(t => t.Id == tabId)) trade.TabId = tabId;
+                    else if (Tabs.Count(t => !t.IsAddButton) == 1) trade.TabId = Tabs.First(t => !t.IsAddButton).Id;
+
+                    var preferred = trade.TabId.HasValue ? Tabs.First(t => t.Id == trade.TabId).Stocks.AsEnumerable() : Enumerable.Empty<Stock>();
+                    trade.Symbol = FidelityMailService.ResolveSymbol(trade.SecurityName, preferred, allStocks);
+                    if (trade.Symbol == null)
+                    {
+                        try
+                        {
+                            var query = string.Join(" ", FidelityMailService.NameTokens(trade.SecurityName).Take(3));
+                            var search = await _stockService.SearchStocksAsync(query);
+                            if (search.Success && search.Data != null)
+                            {
+                                var hit = search.Data.FirstOrDefault(r => FidelityMailService.NameScore(trade.SecurityName, r.Name) >= 0.5);
+                                if (hit != default) trade.Symbol = hit.Symbol;
+                            }
+                        }
+                        catch { }
+                    }
+
+                    AttachTradeRow(trade);
+                    FidelityTrades.Insert(0, trade);
+                }
+
+                while (FidelityTrades.Count > 100)
+                {
+                    var oldest = FidelityTrades.LastOrDefault(t => !t.IsPending) ?? FidelityTrades.Last();
+                    FidelityTrades.Remove(oldest);
+                }
+
+                // Lines whose trade is already journaled (Fidelity sync recorded it the day it
+                // filled) need nothing from the user: retire them before counting.
+                int arrived = result.Trades.Count;
+                await RetireConfirmationsAlreadyJournaledAsync();
+                var stillPending = result.Trades.Where(t => t.IsPending).ToList();
+                int n = stillPending.Count;
+                FidelityMailStatus = n > 0 ? $"Checked {DateTime.Now:t}: {n} new trade line(s)"
+                                   : arrived > 0 ? $"Checked {DateTime.Now:t}: {arrived} confirmation line(s), already recorded"
+                                   : $"Checked {DateTime.Now:t}: no new confirmations";
+                fm.LastStatus = FidelityMailStatus;
+                RaiseFidelityTradeCounts();
+                SaveStocks();
+
+                if (n > 0)
+                {
+                    var lines = stillPending.Take(4).Select(t =>
+                    {
+                        var tab = Tabs.FirstOrDefault(x => x.Id == t.TabId);
+                        return $"{t.Action} {t.SecurityName} @ {t.PriceDisplay}" + (tab != null ? $" ({tab.Name})" : $" (acct ...{t.AccountSuffix})");
+                    });
+                    string body = string.Join("\n", lines) + (n > 4 ? $"\n+{n - 4} more" : "") + "\nClick to update your holdings.";
+                    App.CurrentApp.ShowNotification($"Fidelity: {n} trade confirmation{(n == 1 ? "" : "s")}", body, false, () => ShowMomentumOrTrades());
+                }
+                else if (manual)
+                {
+                    StatusMessage = "No new Fidelity trade confirmations.";
+                }
+            }
+            catch (Exception ex)
+            {
+                FidelityMailStatus = $"Mail check failed: {ex.Message}";
+            }
+            finally
+            {
+                IsFidelityMailChecking = false;
+            }
+        }
+
+        private void ShowMomentumOrTrades()
+        {
+            if (PendingFidelityTradeCount > 0) ReviewFidelityTrades();
+            else RequestShowAndPin?.Invoke(this, EventArgs.Empty);
+        }
+
+        [RelayCommand]
+        private void SetupFidelityMail()
+        {
+            var fm = _settingsService.CurrentSettings.FidelityMail;
+            var window = new GmailSetupWindow(fm.GmailAddress, IsFidelityMailConfigured)
+            {
+                Tester = (email, password) => _fidelityMail.TestConnectionAsync(email, password)
+            };
+
+            if (ShowDialog(window) != true) return;
+
+            if (window.Result == GmailSetupResult.Disconnected)
+            {
+                fm.GmailAddress = string.Empty;
+                fm.AppPasswordProtected = string.Empty;
+                fm.LastStatus = string.Empty;
+                FidelityMailEnabled = false;
+                FidelityMailStatus = "Gmail not connected";
+            }
+            else if (window.Result == GmailSetupResult.Saved)
+            {
+                fm.GmailAddress = window.Email;
+                fm.AppPasswordProtected = FidelityMailService.Protect(window.Password);
+                fm.LastCheckedUtc = DateTime.MinValue;
+                FidelityMailStatus = "Connected";
+                FidelityMailEnabled = true;
+                _ = CheckFidelityMailAsync(manual: false);
+            }
+            OnPropertyChanged(nameof(IsFidelityMailConfigured));
+            SaveStocks();
+        }
+
+        [RelayCommand]
+        private async Task CheckFidelityMailNow()
+        {
+            await CheckFidelityMailAsync(manual: true);
+        }
+
+        [RelayCommand]
+        private void ReviewFidelityTrades()
+        {
+            foreach (var t in FidelityTrades) RefreshTradeRow(t);
+            var window = new TradeSyncWindow { DataContext = this };
+            ShowDialog(window);
+        }
+
+        [RelayCommand]
+        private async Task ApplyFidelityTrade(FidelityTradeConfirmation trade)
+        {
+            if (trade == null || !trade.IsPending) return;
+            trade.RowError = string.Empty;
+
+            var tab = Tabs.FirstOrDefault(t => !t.IsAddButton && t.Id == trade.TabId);
+            if (tab == null) { trade.RowError = "Choose the tab (account) this trade belongs to."; return; }
+
+            string symbol = (trade.Symbol ?? string.Empty).Trim().ToUpperInvariant();
+            if (string.IsNullOrEmpty(symbol)) { trade.RowError = "Enter the ticker symbol."; return; }
+
+            double quantity = 0;
+            bool soldAll = trade.IsSell && trade.SoldAll;
+            if (!soldAll)
+            {
+                if (!double.TryParse(trade.QuantityText.Replace(",", ""), out quantity) || quantity <= 0)
+                {
+                    trade.RowError = "Enter the number of shares (Fidelity's email doesn't include it).";
+                    return;
+                }
+            }
+
+            var stock = tab.Stocks.FirstOrDefault(s => s.Symbol.Equals(symbol, StringComparison.OrdinalIgnoreCase));
+            if (stock == null)
+            {
+                if (trade.IsSell)
+                {
+                    trade.RowError = $"{symbol} isn't in the {tab.Name} tab, so there is nothing to reduce. Fix the tab or symbol, or Skip.";
+                    return;
+                }
+
+                // New position: add it to the tab the same way the search box does.
+                string name = trade.SecurityName;
+                try
+                {
+                    var details = await _stockService.GetStockDetailsAsync(symbol);
+                    if (details.Success && details.Data != default && !string.IsNullOrEmpty(details.Data.Name)) name = details.Data.Name;
+                    else { trade.RowError = $"Yahoo doesn't recognise the symbol {symbol}."; return; }
+                }
+                catch { }
+
+                stock = new Stock { Symbol = symbol, Name = name, Price = 0, Change = 0, ChangePercent = 0 };
+                stock.PropertyChanged += Stock_PropertyChanged;
+                tab.Stocks.Add(stock);
+                UpdateServiceStocks();
+                _ = _stockService.UpdatePricesAsync(SelectedRange);
+            }
+
+            double before = stock.Shares;
+            double after = soldAll ? 0 : (trade.IsSell ? Math.Max(0, before - quantity) : before + quantity);
+
+            if (LabyrinthParkSyncEnabled && IsLabyrinthParkSignedIn && !string.IsNullOrEmpty(tab.AccountCode))
+            {
+                // Server is the source of truth: journal the confirmation as a trade there first.
+                double delta = after - before;
+                if (Math.Abs(delta) < 1e-9) { trade.RowError = "No change in shares."; return; }
+                bool sent = await PostTradeForDeltaAsync(stock, tab.AccountCode!, delta, trade.Price, $"Fidelity confirmation {trade.EmailDate:yyyy-MM-dd} ({trade.SecurityName})", trade.EmailDate.ToLocalTime(), revertOnFailure: false);
+                if (!sent) { trade.RowError = "Labyrinth Park did not accept the trade: " + LabyrinthParkStatus; return; }
+                _lpApplyingRemote = true;
+                try { stock.Shares = after; }
+                finally { _lpApplyingRemote = false; }
+            }
+            else
+            {
+                stock.Shares = after;   // Stock_PropertyChanged saves + re-sorts
+            }
+
+            _settingsService.CurrentSettings.FidelityMail.AccountTabMap[trade.AccountSuffix] = tab.Id;
+            trade.Symbol = symbol;
+            trade.AppliedQuantity = soldAll ? before : quantity;
+            trade.ResolvedAt = DateTime.Now;
+            trade.Status = "Applied";
+            trade.RaiseStatusChanged();
+            RaiseFidelityTradeCounts();
+            CalculatePortfolioTotals();
+            ApplySortInternal();
+            SaveStocks();
+            StatusMessage = $"{tab.Name}: {symbol} {before:0.####} → {after:0.####} shares";
+        }
+
+        [RelayCommand]
+        private void SkipFidelityTrade(FidelityTradeConfirmation trade)
+        {
+            if (trade == null || !trade.IsPending) return;
+            if (trade.TabId.HasValue) _settingsService.CurrentSettings.FidelityMail.AccountTabMap[trade.AccountSuffix] = trade.TabId.Value;
+            trade.Status = "Skipped";
+            trade.ResolvedAt = DateTime.Now;
+            trade.RaiseStatusChanged();
+            RaiseFidelityTradeCounts();
+            SaveStocks();
+        }
+
+        [RelayCommand]
+        private void ShowMomentumAlerts()
+        {
+            var window = new MomentumAlertsWindow { DataContext = this };
+            ShowDialog(window);
+        }
+
+        [RelayCommand]
+        private void ClearMomentumAlerts()
+        {
+            MomentumAlerts.Clear();
+            OnPropertyChanged(nameof(HasMomentumAlerts));
+            SaveStocks();
+        }
+
         // -------------------------------------------------
 
         [ObservableProperty]
@@ -158,7 +733,29 @@ namespace PortfolioWatch.ViewModels
         partial void OnShowFloatingWindowTotalValueChanged(bool value)
         {
             if (!_isLoading) SaveStocks();
+            OnPropertyChanged(nameof(FloatingShowsTotalValue));
         }
+
+        // Private mode: hide share counts and dollar amounts everywhere (percentages,
+        // allocation pies and signals stay). Per device; persisted in settings.
+        [ObservableProperty]
+        private bool _isPrivateMode;
+
+        partial void OnIsPrivateModeChanged(bool value)
+        {
+            Helpers.PrivacyMode.Instance.IsPrivate = value;
+            OnPropertyChanged(nameof(FloatingShowsTotalValue));
+            OnPropertyChanged(nameof(PrivateModeGlyph));
+            OnPropertyChanged(nameof(PrivateModeToolTip));
+            if (!_isLoading) SaveStocks();
+        }
+
+        public bool FloatingShowsTotalValue => ShowFloatingWindowTotalValue && !IsPrivateMode;
+        public string PrivateModeGlyph => IsPrivateMode ? "🙈" : "👁️";
+        public string PrivateModeToolTip => IsPrivateMode ? "Private mode is on: share counts and amounts are hidden. Click to show them." : "Private mode: hide share counts and dollar amounts (for screenshots or showing someone).";
+
+        [RelayCommand]
+        private void TogglePrivateMode() => IsPrivateMode = !IsPrivateMode;
 
         [ObservableProperty]
         private bool _showFloatingWindowIntradayGraph = true;
@@ -277,38 +874,45 @@ namespace PortfolioWatch.ViewModels
                     return;
                 }
 
-                _isTabSwitching = true;
-                try
+                // During startup we must NOT touch other tabs' IsIncludedInTotal —
+                // doing so wipes the per-tab "included in total" flags we just
+                // restored from settings.json (which is the root cause of the
+                // "Include inactive tabs" checkbox losing state across restarts).
+                if (!_isLoading)
                 {
-                    // Uncheck all other tabs
-                    foreach (var tab in Tabs)
+                    _isTabSwitching = true;
+                    try
                     {
-                        if (tab != newValue && !tab.IsAddButton)
+                        // Uncheck all other tabs
+                        foreach (var tab in Tabs)
                         {
-                            tab.IsIncludedInTotal = false;
+                            if (tab != newValue && !tab.IsAddButton)
+                            {
+                                tab.IsIncludedInTotal = false;
+                            }
+                        }
+
+                        // Always include the selected tab
+                        if (!newValue.IsIncludedInTotal)
+                        {
+                            newValue.IsIncludedInTotal = true;
                         }
                     }
-
-                    // Always include the selected tab
-                    if (!newValue.IsIncludedInTotal)
+                    finally
                     {
-                        newValue.IsIncludedInTotal = true;
+                        _isTabSwitching = false;
                     }
                 }
-                finally
-                {
-                    _isTabSwitching = false;
-                }
-                
+
                 UpdateAllIncludedState();
 
                 if (!IsMergedView)
                 {
                     Stocks = newValue.Stocks;
                 }
-                
+
                 UpdateServiceStocks();
-                
+
                 CalculatePortfolioTotals();
                 ApplySortInternal();
                 if (!_isLoading) SaveStocks();
@@ -395,6 +999,14 @@ namespace PortfolioWatch.ViewModels
                 case "1mo":
                     DayChangeLabel = "30D $";
                     ChangePercentLabel = "30D %";
+                    break;
+                case "3mo":
+                    DayChangeLabel = "3M $";
+                    ChangePercentLabel = "3M %";
+                    break;
+                case "6mo":
+                    DayChangeLabel = "6M $";
+                    ChangePercentLabel = "6M %";
                     break;
                 case "1y":
                     DayChangeLabel = "1Y $";
@@ -580,6 +1192,7 @@ namespace PortfolioWatch.ViewModels
         public MainViewModel(SettingsService settingsService)
         {
             _stockService = new StockService();
+            _stockService.MomentumSignalDetected += OnMomentumSignal;
             _settingsService = settingsService;
             _updateService = new UpdateService();
             _geminiService = new GeminiService();
@@ -618,6 +1231,7 @@ namespace PortfolioWatch.ViewModels
 
         private void Tabs_CollectionChanged(object? sender, System.Collections.Specialized.NotifyCollectionChangedEventArgs e)
         {
+            OnPropertyChanged(nameof(EditableTabs));
             UpdateIsSingleTab();
             UpdateAllIncludedState();
             CalculatePortfolioTotals();
@@ -786,7 +1400,36 @@ namespace PortfolioWatch.ViewModels
             SelectedRange = settings.SelectedRange;
             ShowFloatingWindowIntradayPercent = settings.ShowFloatingWindowIntradayPercent;
             ShowFloatingWindowTotalValue = settings.ShowFloatingWindowTotalValue;
+            IsPrivateMode = settings.PrivateMode;
+            Helpers.PrivacyMode.Instance.IsPrivate = settings.PrivateMode;
             ShowFloatingWindowIntradayGraph = settings.ShowFloatingWindowIntradayGraph;
+
+            // Momentum alert settings + history
+            MomentumAlertsEnabled = settings.MomentumAlertsEnabled;
+            MomentumAlertOnApproach = settings.MomentumAlertOnApproach;
+            MomentumAlertHeldOnly = settings.MomentumAlertHeldOnly;
+            ShowChartSignals = settings.ShowChartSignals;
+            RsiOversold = settings.RsiOversold > 0 ? settings.RsiOversold : 30;
+            RsiOverbought = settings.RsiOverbought > 0 ? settings.RsiOverbought : 70;
+            ApplyMomentumConfig();
+            MomentumAlerts.Clear();
+            if (settings.MomentumAlertHistory != null)
+            {
+                foreach (var a in settings.MomentumAlertHistory.OrderByDescending(a => a.Time).Take(200)) MomentumAlerts.Add(a);
+            }
+            OnPropertyChanged(nameof(HasMomentumAlerts));
+
+            LoadFidelityMail(settings);
+            StartFidelityAutoSync();
+            LoadLabyrinthPark(settings);
+
+            // Restore merged-view state AFTER tabs are populated. OnIsMergedViewChanged
+            // depends on Tabs and SelectedTab being already set up.
+            IsMergedView = settings.IsMergedView;
+
+            // Recompute the tri-state "Include inactive tabs" checkbox now that
+            // per-tab IsIncludedInTotal flags have been restored.
+            UpdateAllIncludedState();
 
             // Apply sort
             ApplySortInternal();
@@ -795,6 +1438,9 @@ namespace PortfolioWatch.ViewModels
             IsBusy = false;
             _isLoading = false;
             _dataLoaded = true;
+
+            // Labyrinth Park sync (if enabled): pull tabs/holdings from the website, start timers
+            _ = InitializeLabyrinthParkSyncAsync();
 
             // Initial fetch - Update Prices in background
             // We don't await this to allow the UI to be responsive immediately
@@ -859,6 +1505,7 @@ namespace PortfolioWatch.ViewModels
                 foreach (Stock stock in e.NewItems)
                 {
                     stock.PropertyChanged += Stock_PropertyChanged;
+                    OnLocalStockAdded(sender, stock);
                 }
             }
             if (e.OldItems != null)
@@ -866,6 +1513,7 @@ namespace PortfolioWatch.ViewModels
                 foreach (Stock stock in e.OldItems)
                 {
                     stock.PropertyChanged -= Stock_PropertyChanged;
+                    OnLocalStockRemoved(sender, stock);
                 }
             }
             CalculatePortfolioTotals();
@@ -883,6 +1531,7 @@ namespace PortfolioWatch.ViewModels
                 {
                     SaveStocks();
                     ApplySortInternal();
+                    OnLocalSharesChanged(sender as Stock);
                 }
                 else if ((SortProperty == "MarketValue" || SortProperty == "DayChangeValue") && 
                          (e.PropertyName == nameof(Stock.Price) || e.PropertyName == nameof(Stock.Change)))
@@ -1093,13 +1742,25 @@ namespace PortfolioWatch.ViewModels
             settings.WindowTitle = WindowTitle;
             settings.IsIndexesVisible = IsIndexesVisible;
             settings.IsPortfolioMode = IsPortfolioMode;
+            settings.IsMergedView = IsMergedView;
             settings.Theme = CurrentTheme;
             settings.WindowOpacity = WindowOpacity;
             settings.UIScale = UIScale;
             settings.SelectedRange = SelectedRange;
             settings.ShowFloatingWindowIntradayPercent = ShowFloatingWindowIntradayPercent;
             settings.ShowFloatingWindowTotalValue = ShowFloatingWindowTotalValue;
+            settings.PrivateMode = IsPrivateMode;
             settings.ShowFloatingWindowIntradayGraph = ShowFloatingWindowIntradayGraph;
+            settings.MomentumAlertsEnabled = MomentumAlertsEnabled;
+            settings.MomentumAlertOnApproach = MomentumAlertOnApproach;
+            settings.MomentumAlertHeldOnly = MomentumAlertHeldOnly;
+            settings.ShowChartSignals = ShowChartSignals;
+            settings.RsiOversold = RsiOversold;
+            settings.RsiOverbought = RsiOverbought;
+            settings.MomentumAlertHistory = MomentumAlerts.ToList();
+            SyncFidelityMailToSettings(settings);
+            SyncLabyrinthParkToSettings(settings);
+            ScheduleConfigPush();
             settings.SelectedTabIndex = SelectedTab != null ? Tabs.IndexOf(SelectedTab) : 0;
             settings.IsFirstRun = false;
         }
@@ -1135,6 +1796,7 @@ namespace PortfolioWatch.ViewModels
                     try
                     {
                         await _stockService.UpdateAllDataAsync(SelectedRange);
+                        await PushDesktopSignalsAsync();
                     }
                     catch (Exception ex)
                     {
@@ -1395,6 +2057,21 @@ namespace PortfolioWatch.ViewModels
         {
             if (stock == null || SelectedTab == null || SelectedTab.IsAddButton) return;
 
+            // With Labyrinth Park sync on, removing a held row is a SELL on the server (see
+            // OnLocalStockRemoved). Make that explicit and let the user back out.
+            if (LabyrinthParkSyncEnabled && IsLabyrinthParkSignedIn && !string.IsNullOrEmpty(SelectedTab.AccountCode))
+            {
+                double server = _lpServerShares.TryGetValue(SelectedTab.AccountCode + "|" + stock.Symbol, out var sv) ? sv : 0;
+                if (server > 1e-9)
+                {
+                    var ok = new ConfirmationWindow($"Remove {stock.Symbol}?",
+                        $"Labyrinth Park sync is on, so removing this row records a SELL of all {server:0.###} shares at {stock.Price:C2} on labyrinthpark.org, for the website and the phone too.\n\n" +
+                        "If you sold at Fidelity at a different price, cancel and let the Fidelity confirmation email record it (or add the trade on the holdings page). To hide the row only on this desktop, turn off Labyrinth Park sync first.",
+                        isAlert: false, icon: "🔒", yesButtonText: "Remove and record sale", noButtonText: "Cancel").ShowDialog();
+                    if (ok != true) return;
+                }
+            }
+
             SelectedTab.Stocks.Remove(stock);
             UpdateServiceStocks();
             SaveStocks();
@@ -1626,6 +2303,7 @@ namespace PortfolioWatch.ViewModels
         [RelayCommand]
         private void NormalizeCurrentTab()
         {
+            if (SelectedTab != null && !string.IsNullOrEmpty(SelectedTab.AccountCode) && LabyrinthParkBlocksLocalImport("Normalizing share counts")) return;
             SaveStocks(); // Ensure latest changes are persisted
 
             if (TotalPortfolioValue <= 0)
@@ -1850,6 +2528,7 @@ namespace PortfolioWatch.ViewModels
         [RelayCommand]
         private async Task ImportFromScreenshot()
         {
+            if (LabyrinthParkBlocksLocalImport("Importing from a screenshot")) return;
             await Task.Yield(); // Ensure async execution context
             var importWindow = new ScreenshotImportWindow();
             
@@ -2029,6 +2708,7 @@ namespace PortfolioWatch.ViewModels
         [RelayCommand]
         private void OpenPortfolio()
         {
+            if (LabyrinthParkBlocksLocalImport("Opening a .pwatch file")) return;
             var dialog = new Microsoft.Win32.OpenFileDialog
             {
                 DefaultExt = ".pwatch",
@@ -2571,6 +3251,49 @@ namespace PortfolioWatch.ViewModels
                 }
             }
 
+            // Compute portfolio-wide weighted relative-volume series:
+            //   ratio[t] = Σᵢ (wᵢ × volᵢ[t] / baselineᵢ)
+            // where weights are by current market value (excluding stocks with no
+            // baseline volume so they don't drag the ratio toward zero).
+            var intradayPortfolioVolumeRatio = new System.Collections.Generic.List<double>();
+            if (intradayPortfolioTimestamps.Count > 0)
+            {
+                var stocksWithVolume = includedStocks
+                    .Where(s => s.Shares > 0
+                                && s.IntradayAverageVolumePerBar > 0
+                                && s.IntradayVolume != null
+                                && s.IntradayTimestamps != null
+                                && s.IntradayVolume.Count > 0)
+                    .ToList();
+
+                double totalWeight = 0;
+                foreach (var s in stocksWithVolume)
+                {
+                    double sharesD = s.IsCusip ? s.TrackingShares : s.Shares;
+                    totalWeight += sharesD * (double)s.Price;
+                }
+
+                foreach (var ts in intradayPortfolioTimestamps)
+                {
+                    double weightedRatio = 0;
+                    if (totalWeight > 0)
+                    {
+                        foreach (var s in stocksWithVolume)
+                        {
+                            int idx = s.IntradayTimestamps.FindLastIndex(t => t <= ts);
+                            if (idx < 0 || idx >= s.IntradayVolume.Count) continue;
+                            double bucketVol = s.IntradayVolume[idx];
+                            if (bucketVol <= 0) continue;
+
+                            double sharesD = s.IsCusip ? s.TrackingShares : s.Shares;
+                            double weight = (sharesD * (double)s.Price) / totalWeight;
+                            weightedRatio += weight * (bucketVol / s.IntradayAverageVolumePerBar);
+                        }
+                    }
+                    intradayPortfolioVolumeRatio.Add(weightedRatio);
+                }
+            }
+
             PortfolioHistory = portfolioHistory;
             PortfolioTimestamps = portfolioTimestamps;
             PortfolioDayProgress = maxDayProgress;
@@ -2600,6 +3323,7 @@ namespace PortfolioWatch.ViewModels
             IntradayPortfolioHistory = intradayPortfolioHistory;
             IntradayPortfolioTimestamps = intradayPortfolioTimestamps;
             IntradayPortfolioDayProgress = maxIntradayDayProgress;
+            IntradayPortfolioVolumeRatio = intradayPortfolioVolumeRatio;
 
             decimal previousIntradayValue = totalValue - totalIntradayChangeValue;
             if (previousIntradayValue != 0)

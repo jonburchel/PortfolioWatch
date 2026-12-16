@@ -263,3 +263,7 @@ OpenCover/
 
 # Mac
 .DS_Store
+
+# Personal portfolio exports and assistant scratch files
+*.pwatch
+.claude-scratch/

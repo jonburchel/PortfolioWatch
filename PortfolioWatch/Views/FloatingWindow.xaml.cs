@@ -53,6 +53,11 @@ namespace PortfolioWatch.Views
 
         private void TopmostTimer_Tick(object? sender, EventArgs e)
         {
+            // Stand down while a full-screen topmost overlay from another process is in the
+            // foreground (Snipping Tool Win+Shift+S, other capture tools, full-screen video).
+            // Re-asserting Topmost here would climb above the overlay and hide its capture box.
+            if (Helpers.ForegroundOverlay.IsFullScreenOverlayActive()) return;
+
             // Discreetly enforce Topmost without stealing focus
             this.Topmost = true;
             
@@ -102,6 +107,8 @@ namespace PortfolioWatch.Views
         private void HoverTimer_Tick(object? sender, EventArgs e)
         {
             _hoverTimer.Stop();
+            // Don't peek the main window while a screen-capture overlay is active.
+            if (Helpers.ForegroundOverlay.IsFullScreenOverlayActive()) return;
             OpenRequested?.Invoke(this, new OpenEventArgs(false));
         }
 

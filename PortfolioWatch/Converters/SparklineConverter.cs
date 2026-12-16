@@ -50,7 +50,8 @@ namespace PortfolioWatch.Converters
 
                 if (selectedRange == "1d" || timestamps == null || timestamps.Count != history.Count || timestamps.Count == 0)
                 {
-                    // Original logic for 1d or missing timestamps
+                    // 1D: bars only span up to current dayProgress, so x positions
+                    // stop short of the right edge during pre-close hours.
                     double totalWidth = width * dayProgress;
                     double step = history.Count > 1 ? totalWidth / (history.Count - 1) : 0;
 
@@ -67,27 +68,16 @@ namespace PortfolioWatch.Converters
                 }
                 else
                 {
-                    // Time-based logic for historical ranges
-                    DateTime endTime = timestamps.Last();
-                    DateTime startTime;
-
-                    switch (selectedRange)
-                    {
-                        case "5d": startTime = endTime.AddDays(-5); break;
-                        case "1mo": startTime = endTime.AddMonths(-1); break;
-                        case "1y": startTime = endTime.AddYears(-1); break;
-                        case "5y": startTime = endTime.AddYears(-5); break;
-                        case "10y": startTime = endTime.AddYears(-10); break;
-                        default: startTime = timestamps.First(); break; // Fallback
-                    }
-
-                    double totalSeconds = (endTime - startTime).TotalSeconds;
-                    if (totalSeconds <= 0) totalSeconds = 1;
+                    // Non-1D: index-based spacing. Yahoo only returns bars during
+                    // trading hours/days, so giving each bar equal width naturally
+                    // compresses out overnight and weekend gaps. (Calendar-time
+                    // spacing was producing long flat sections covering market
+                    // closures, especially noticeable on 5d and 1mo charts.)
+                    double step = history.Count > 1 ? width / (history.Count - 1) : 0;
 
                     for (int i = 0; i < history.Count; i++)
                     {
-                        double timeOffset = (timestamps[i] - startTime).TotalSeconds;
-                        double x = (timeOffset / totalSeconds) * width;
+                        double x = i * step;
                         double y = height - ((history[i] - min) / range * height);
 
                         if (!double.IsNaN(x) && !double.IsInfinity(x) && !double.IsNaN(y) && !double.IsInfinity(y))

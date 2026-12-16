@@ -1,4 +1,21 @@
-taskkill -im "PortfolioWatch.exe" -f
+## Wait for any current process to flush + close gracefully (settings.json saves on every state change,
+## but CloseMainWindow gives WPF a moment to finish any in-flight save before the bits get replaced).
+$proc = Get-Process -Name "PortfolioWatch" -ErrorAction SilentlyContinue
+if ($proc) {
+    Write-Host "Asking running PortfolioWatch to close gracefully..."
+    foreach ($p in $proc) {
+        try { $p.CloseMainWindow() | Out-Null } catch {}
+    }
+    Start-Sleep -Seconds 2
+    $proc = Get-Process -Name "PortfolioWatch" -ErrorAction SilentlyContinue
+    if ($proc) {
+        Write-Host "Forcing close..."
+        foreach ($p in $proc) {
+            try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {}
+        }
+        Start-Sleep -Seconds 1
+    }
+}
 
 # publish.ps1
 clear

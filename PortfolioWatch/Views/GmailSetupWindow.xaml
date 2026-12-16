@@ -1,0 +1,89 @@
+<Window x:Class="PortfolioWatch.Views.GmailSetupWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+        xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+        mc:Ignorable="d"
+        Title="Gmail Connection" Height="470" Width="520"
+        WindowStartupLocation="CenterScreen"
+        ResizeMode="NoResize"
+        Background="{DynamicResource WindowBackgroundBrush}"
+        Foreground="{DynamicResource PrimaryForegroundBrush}"
+        Style="{StaticResource WindowStyle}">
+
+    <Window.Resources>
+        <Style TargetType="Button">
+            <Setter Property="Padding" Value="14,7"/>
+            <Setter Property="Margin" Value="5,0,0,0"/>
+            <Setter Property="FontSize" Value="13"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="4" Opacity="{TemplateBinding Opacity}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+            <Style.Triggers>
+                <Trigger Property="IsEnabled" Value="False">
+                    <Setter Property="Opacity" Value="0.5"/>
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+        <Style TargetType="TextBox">
+            <Setter Property="Background" Value="{DynamicResource ControlBackgroundBrush}"/>
+            <Setter Property="Foreground" Value="{DynamicResource PrimaryForegroundBrush}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource ControlBorderBrush}"/>
+            <Setter Property="Padding" Value="6,5"/>
+            <Setter Property="FontSize" Value="13"/>
+        </Style>
+        <Style TargetType="PasswordBox">
+            <Setter Property="Background" Value="{DynamicResource ControlBackgroundBrush}"/>
+            <Setter Property="Foreground" Value="{DynamicResource PrimaryForegroundBrush}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource ControlBorderBrush}"/>
+            <Setter Property="Padding" Value="6,5"/>
+            <Setter Property="FontSize" Value="13"/>
+        </Style>
+    </Window.Resources>
+
+    <Grid Margin="20">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <TextBlock Text="Connect Gmail for Fidelity trade sync" FontSize="20" FontWeight="SemiBold" Margin="0,0,0,6"/>
+        <TextBlock Grid.Row="1" TextWrapping="Wrap" FontSize="12" Foreground="{DynamicResource SecondaryForegroundBrush}" Margin="0,0,0,14">
+            Portfolio Watch reads Fidelity's "Your trade confirmation is available" emails over IMAP (read-only, nothing is changed in your mailbox)
+            and lists each BOUGHT / SOLD line so you can update your holdings in one click. It uses a Google App Password, stored encrypted for your Windows account only.
+            <LineBreak/><LineBreak/>
+            1. Turn on 2-Step Verification for the Google account if it isn't already.
+            <LineBreak/>
+            2. Create an App Password at <Hyperlink NavigateUri="https://myaccount.google.com/apppasswords" RequestNavigate="Hyperlink_RequestNavigate" Foreground="{DynamicResource AccentColorBrush}">myaccount.google.com/apppasswords</Hyperlink> (name it "Portfolio Watch").
+            <LineBreak/>
+            3. Paste the 16-character password below.
+        </TextBlock>
+
+        <TextBlock Grid.Row="2" Text="Gmail address" FontSize="12" Margin="0,0,0,3" Foreground="{DynamicResource SecondaryForegroundBrush}"/>
+        <TextBox Grid.Row="3" x:Name="EmailBox" Margin="0,0,0,10"/>
+        <StackPanel Grid.Row="4">
+            <TextBlock Text="App Password" FontSize="12" Margin="0,0,0,3" Foreground="{DynamicResource SecondaryForegroundBrush}"/>
+            <PasswordBox x:Name="PasswordBox" Margin="0,0,0,10"/>
+        </StackPanel>
+
+        <TextBlock Grid.Row="5" x:Name="StatusText" TextWrapping="Wrap" FontSize="12" Foreground="{DynamicResource SecondaryForegroundBrush}" VerticalAlignment="Top"/>
+
+        <StackPanel Grid.Row="6" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,10,0,0">
+            <Button x:Name="DisconnectButton" Content="Disconnect" Click="Disconnect_Click" Background="Transparent" Foreground="{DynamicResource NegativeColorBrush}" BorderThickness="1" BorderBrush="{DynamicResource ControlBorderBrush}"/>
+            <Button Content="Cancel" Click="Cancel_Click" Background="Transparent" Foreground="{DynamicResource PrimaryForegroundBrush}" BorderThickness="1" BorderBrush="{DynamicResource ControlBorderBrush}"/>
+            <Button x:Name="SaveButton" Content="Test &amp; save" Click="Save_Click" Background="{DynamicResource AccentColorBrush}" Foreground="White" BorderThickness="0"/>
+        </StackPanel>
+    </Grid>
+</Window>

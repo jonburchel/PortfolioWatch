@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.ObjectModel;
 using System.Linq;
 using CommunityToolkit.Mvvm.ComponentModel;
@@ -33,6 +33,10 @@ namespace PortfolioWatch.ViewModels
         [ObservableProperty]
         private bool _isIncludedInTotal;
 
+        // Labyrinth Park account this tab mirrors (null = pure watchlist). Set by the sync service.
+        [ObservableProperty]
+        private string? _accountCode;
+
         [ObservableProperty]
         private double _portfolioPercentage;
 
@@ -57,6 +61,7 @@ namespace PortfolioWatch.ViewModels
             Id = model.Id;
             Name = model.Name;
             IsIncludedInTotal = model.IsIncludedInTotal;
+            AccountCode = model.AccountCode;
 
             if (model.TaxAllocations != null && model.TaxAllocations.Any())
             {
@@ -109,6 +114,7 @@ namespace PortfolioWatch.ViewModels
                 Id = Id,
                 Name = Name,
                 IsIncludedInTotal = IsIncludedInTotal,
+                AccountCode = AccountCode,
                 Stocks = new System.Collections.Generic.List<Stock>(Stocks),
                 TaxAllocations = new System.Collections.Generic.List<TaxAllocation>(TaxAllocations)
             };

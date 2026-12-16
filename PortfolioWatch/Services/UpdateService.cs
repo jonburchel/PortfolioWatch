@@ -136,7 +136,10 @@ namespace PortfolioWatch.Services
                         isHashMatch = IsHashInBody(release.Body, currentHash);
                     }
 
-                    if (!isHashMatch)
+                    // A different file is not a newer file. A build made on this machine never
+                    // matches a published hash, and without this check the app offered the
+                    // year-old v1.0 release as an "update" and replaced a newer build with it.
+                    if (!isHashMatch && IsReleaseNewer(release, currentBinaryPath))
                     {
                         return new UpdateInfo
                         {
@@ -155,6 +158,61 @@ namespace PortfolioWatch.Services
             }
 
             return new UpdateInfo { IsUpdateAvailable = false };
+        }
+
+        /// <summary>
+        /// True only when the release is ahead of the running build: a higher version
+        /// number, or the same version published after this build was made.
+        /// A release with a lower version is never offered.
+        /// </summary>
+        private static bool IsReleaseNewer(GitHubRelease release, string currentBinaryPath)
+        {
+            var built = BuildTimeUtc(currentBinaryPath);
+            var published = release.PublishedAt.Kind == DateTimeKind.Local
+                ? release.PublishedAt.ToUniversalTime()
+                : DateTime.SpecifyKind(release.PublishedAt, DateTimeKind.Utc);
+            bool publishedLater = published > built;
+
+            var current = Normalize(System.Reflection.Assembly.GetExecutingAssembly().GetName().Version);
+            var offered = ParseTagVersion(release.TagName);
+
+            // A tag that is not a version number: go by dates alone.
+            if (offered == null || current == null) return publishedLater;
+
+            int order = offered.CompareTo(current);
+            if (order > 0) return true;
+            if (order < 0) return false;
+            return publishedLater;
+        }
+
+        public static Version? ParseTagVersion(string? tag)
+        {
+            if (string.IsNullOrWhiteSpace(tag)) return null;
+            var text = tag.Trim().TrimStart('v', 'V');
+            int cut = text.IndexOfAny(new[] { '-', '+', ' ' });
+            if (cut >= 0) text = text.Substring(0, cut);
+            if (!text.Contains('.')) text += ".0";
+            return Version.TryParse(text, out var v) ? Normalize(v) : null;
+        }
+
+        private static Version? Normalize(Version? v) =>
+            v == null ? null : new Version(v.Major, v.Minor, Math.Max(v.Build, 0), Math.Max(v.Revision, 0));
+
+        /// <summary>When this build was made: the app's dll beside the launcher, or the single-file exe itself.</summary>
+        private static DateTime BuildTimeUtc(string currentBinaryPath)
+        {
+            try
+            {
+                var dll = Path.ChangeExtension(currentBinaryPath, ".dll");
+                var exeTime = File.GetLastWriteTimeUtc(currentBinaryPath);
+                // A single-file exe carries the code itself; a small launcher runs the dll next to it.
+                bool isLauncher = new FileInfo(currentBinaryPath).Length < 5 * 1024 * 1024 && File.Exists(dll);
+                return isLauncher ? File.GetLastWriteTimeUtc(dll) : exeTime;
+            }
+            catch
+            {
+                return DateTime.UtcNow;
+            }
         }
 
         private string ComputeSha256Hash(string filePath)
